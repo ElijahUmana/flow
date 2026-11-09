@@ -1902,3 +1902,954 @@
         if (e.channel === 'flow:find-quote') {
           const done = a && quoteWaits.get(a.id);
           if (done) done(!!a.found);
+          return;
+        }
+        if (e.channel === 'flow:nav-can?') {
+          // a page that just loaded asks where ‹ and › can go (guest-preload.js; updateNav sends it)
+          t.navCanSent = null;
+          if (t === st()) updateNav();
+          return;
+        }
+        if (e.channel === 'flow:sub-wheel' || e.channel === 'flow:sub-scrolled') {
+          // an iframe's wheel or scroll, for the page's own frame, which decides a swipe between pages (guest-preload.js)
+          if (t.wv && t.guestId != null) t.wv.send(e.channel, a);
+          return;
+        }
+        if (e.channel === 'flow:swipe' || e.channel === 'flow:swipe-end') {
+          swipeArrow(t, e.channel === 'flow:swipe-end', a);
+          return;
+        }
+        if (e.channel === 'flow:pinch') {
+          // nav decides by the fingers down (pinchKind): a pinch of the space's it has already zoomed, and this window
+          // does nothing; the window's own the page zooms itself, as Chrome does
+          if (!a || onPinch({ ...a, used: false, t: performance.timeOrigin + e.timeStamp })) return;
+          window.flow.pinchPage(t.guestId, a).catch((err) => console.warn('flow page: a pinch could not zoom the page', err));
+          return;
+        }
+        if (!a || e.channel !== 'flow:wheel') return;
+        if (t.swipeLock) swipeQuiet(t);
+        onWheel({ dx: a.dx, dy: a.dy, t: a.t, used: !!a.used });
+        // Chromium updates the page state about a second after a scroll stops (smooth scrolling runs on a bit).
+        refreshSoon(t, 2500);
+      });
+      pgv.insertBefore(wv, fresh);
+      layout();
+      renderView();
+      updateNav();
+    }
+
+    function unbind(t) {
+      const wv = t.wv;
+      setGuestVisible(t, false);
+      if (wv) {
+        for (const [type, f] of t.mine) wv.removeEventListener(type, f);
+        t.mine.length = 0;
+      }
+      if (t.guestId != null) byGuest.delete(t.guestId);
+      t.wv = null;
+      t.guestId = null;
+      t.flowVisible = null;
+      return wv;
+    }
+    function dropTab(t) {
+      if (pendingFocus === t) dropPendingFocus();
+      clearTimeout(t.histTimer);
+      t.histTimer = 0;
+      clearTimeout(t.bindRetry);
+      t.bindRetry = 0;
+      clearRecoveryHistory(t);
+      if (t.ask) {
+        const q = t.ask;
+        t.ask = null;
+        q.answer(false);
+      }
+      const wv = unbind(t);
+      if (wv) wv.remove();
+      t.playing = false;
+    }
+
+    /* ---------- tab actions ---------- */
+    function newTab(u, { show = true, after } = {}) {
+      if (disposed) return -1;
+      const t = makeTab(u, '');
+      const at = Number.isInteger(after) && after >= 0 ? after + 1 : tabs.length;
+      tabs.splice(at, 0, t);
+      if (at <= cur && tabs.length > 1 && !show) cur += 1;
+      if (show) selectTab(at, true);
+      else renderStrip();
+      emitTabs();
+      return at;
+    }
+
+    function selectTab(i, force) {
+      if (disposed || i < 0 || i >= tabs.length || (i === cur && !force)) return;
+      stampSeen();
+      if (st() && st() !== tabs[i]) refreshHistory(st());
+      if (findTab && findTab !== tabs[i]) closeFind(false);
+      cur = i;
+      dirty = false;
+      dropPendingFocus();
+      hideMark();
+      render();
+      const t = st();
+      cancelSleep(t);
+      setGuestVisible(t, visible);
+      createWebview(t);
+      layout();
+      if (!t.url) {
+        input.focus();
+        input.select();
+      } else {
+        if (document.activeElement === input) input.blur();
+        focusTab(t);
+      }
+      onTitle(t.title);
+      // The window shows another page now: its address goes to the app as a navigation does (app.js keeps it).
+      if (t.url) onNavigate({ url: tidy(t.url), title: t.title });
+      emitTabs();
+    }
+
+    /* ⌘W, × and a middle click: the tab goes at once, never with a question (owner, Nov 1 20:47). false: it is the
+       last tab, which goes with its window. */
+    function closeTab(i) {
+      const k = Number.isInteger(i) ? i : cur;
+      if (disposed || k < 0 || k >= tabs.length) return true;
+      if (tabs.length === 1) return false;
+      removeTab(k);
+      return true;
+    }
+
+    // The tabs closed here, the last first (⇧⌘T): where each was, and its page as a kept tab. how: 'moved' (to another
+    // window: not kept), 'self' (the page closed itself: kept, nothing left to hold), else closed by the owner.
+    const closedTabs = [];
+    function removeTab(k, how) {
+      const t = tabs[k];
+      let c = null;
+      if (t.url && how !== 'moved') {
+        c = { at: k, kept: { id: t.id, url: tidy(t.url), title: t.title, history: t.history, zoom: t.zoom, scroll: t.place || t.scroll, before: t.before, after: t.after, icon: t.icon }, live: null, timer: 0 };
+        closedTabs.push(c);
+        if (closedTabs.length > 10) letGo(closedTabs.shift());
+      }
+      if (findTab === t) closeFind(false);
+      if (c && how !== 'self') hold(t, c);
+      else dropTab(t);
+      tabs.splice(k, 1);
+      if (k === cur) {
+        // The tab to its right takes its place, or the one to its left when it was the last.
+        cur = Math.min(k, tabs.length - 1);
+        selectTab(cur, true);
+        return;
+      }
+      if (k < cur) cur -= 1;
+      renderStrip();
+      emitTabs();
+    }
+
+    /* A page that closed itself: its tab goes. The last tab becomes a new tab, and the app may close the window. */
+    function closeSelf(t) {
+      const k = tabs.indexOf(t);
+      if (disposed || k < 0) return;
+      if (tabs.length > 1) {
+        removeTab(k, 'self');
+        return;
+      }
+      if (findTab === t) closeFind(false);
+      dropTab(t);
+      Object.assign(t, { id: newTabId(), url: '', title: '', err: null, loading: false, inflight: false, typed: null, committed: '', history: null, historyJSON: '', navAt: null, zoom: 0, before: [], after: [] });
+      render();
+      onTitle('');
+      emitTabs();
+      onClose();
+    }
+
+    /* Whether a tab's site guards typing it has not saved yet (its beforeunload, as Chromium counts it). */
+    function guarded(t) {
+      if (t.guestId == null || typeof window.flow.pageHasUnsavedChanges !== 'function') return Promise.resolve(false);
+      return window.flow.pageHasUnsavedChanges(t.guestId).catch((e) => {
+        console.error('flow page: could not ask the page about unsaved typing', e);
+        return false;
+      });
+    }
+    /* A closed tab's page goes with it, unless its site guards unsaved typing (Docs, Gmail): then it lives on out of
+       sight for HOLD_MS, so the site can finish saving, and ⇧⌘T in that time brings back the same page, typing and
+       all. A webview dies when it leaves the document, so it waits hidden where it is. */
+    function hold(t, c) {
+      if (t.guestId == null || t.err || typeof window.flow.pageHasUnsavedChanges !== 'function') {
+        dropTab(t);
+        return;
+      }
+      setGuestVisible(t, false);
+      if (pendingFocus === t) dropPendingFocus();
+      if (t.ask) {
+        const q = t.ask;
+        t.ask = null;
+        q.answer(false);
+      }
+      t.wv.classList.add('off');
+      c.live = t;
+      // ⇧⌘T later reopens the page where it is now: its history and place are read before it goes (a close right
+      // after a navigation would otherwise keep the history from before it)
+      const history = typeof window.flow.pageHistory === 'function'
+        ? window.flow.pageHistory(t.guestId).then(validHistory, (e) => {
+          console.warn('flow page: could not read a closed tab\'s history', e);
+          return null;
+        })
+        : Promise.resolve(null);
+      Promise.all([guarded(t), history, scrollNow(t)]).then(([yes, h, at]) => {
+        if (c.live !== t) return;
+        if (h) c.kept.history = h;
+        if (at) c.kept.scroll = at;
+        if (!yes || disposed) letGo(c);
+        else c.timer = setTimeout(() => letGo(c), HOLD_MS);
+      });
+    }
+    function letGo(c) {
+      clearTimeout(c.timer);
+      const t = c.live;
+      c.live = null;
+      if (t && !tabs.includes(t)) dropTab(t);
+    }
+    /* Where a live tab is, kept on the tab as a quit keeps it: its history as Chromium has it and where its page is
+       scrolled now (or where the page last said it came to rest). A tab without its page comes back from these. */
+    async function keepPlace(t) {
+      const [now, , pdf] = await Promise.all([scrollNow(t), refreshHistory(t), pdfPlace(t)]);
+      // A place kept from before that the page has not put back yet (it has not come to rest anywhere since it
+      // loaded, as when Flow quits while it still loads) stays the place: the page there now is not where it was left.
+      if (t.putting) {
+        t.scroll = t.putting;
+        return;
+      }
+      // A PDF's place is its viewer's: kept even when its page, which never scrolls, did not answer in time.
+      const at = now || t.place || (pdf && { x: 0, y: 0 });
+      if (at) t.scroll = pdf ? { ...at, pdf } : at;
+    }
+    /* A tab nobody has looked at for unloadAfter gives up its page to keep the Mac light (lead, item 57). It keeps its
+       address, history, place and zoom (its note and highlights go by its address) and comes back where it was when
+       it shows again. Never the tab on screen, one holding typing its site guards, one playing sound or video, one
+       with a live popup, or a tab in a pop-out space on screen. */
+    const seen = (t) => t === st() && visible && document.visibilityState === 'visible';
+    function stampSeen() {
+      const now = Date.now();
+      for (const t of tabs) if (seen(t)) t.seenAt = now;
+    }
+    const mayRest = (t) => tabs.includes(t) && t.wv && t.guestId != null && !seen(t) && !t.playing && !t.ask && !t.login &&
+      findTab !== t && !(popout && document.visibilityState === 'visible');
+    function cancelSleep(t) {
+      if (!t.leased) return;
+      t.leased = false;
+      if (t.guestId != null) window.flow.pageSleep(t.guestId, false);
+    }
+    async function sleepTab(t) {
+      if (disposed || !mayRest(t) || typeof window.flow.pageSleep !== 'function' || !window.flow.pageSleep(t.guestId, true)) return false;
+      t.leased = true;
+      try {
+        if (!mayRest(t) || (await guarded(t)) || !mayRest(t)) return false;
+        await keepPlace(t);
+        if (disposed || !mayRest(t)) return false;
+        dropTab(t);
+        t.restored = false;
+        emitTabs();
+        return true;
+      } finally {
+        cancelSleep(t);
+      }
+    }
+    function sleepIdle(after) {
+      const now = Date.now();
+      return Promise.all(tabs.filter((t) => t.wv && now - t.seenAt >= after).map(sleepTab)).then((r) => r.filter(Boolean).length);
+    }
+    /* A guarded page its tab leaves for good (a crossing to a page of another kind): its webview lives on out of
+       sight for HOLD_MS, deaf to the page, and the tab goes on without it (dropTab then finds no webview). */
+    function park(t) {
+      const wv = unbind(t);
+      wv.classList.add('off');
+      setTimeout(() => wv.remove(), HOLD_MS);
+    }
+
+    /* A tab going to another window, as it is now: its history and place read first. */
+    function tabOut(t, at) {
+      if (disposed || !onTabOut || tabs.length < 2 || !tabs.includes(t)) return;
+      Promise.all([refreshHistory(t), scrollNow(t)]).then(([, place]) => {
+        const k = tabs.indexOf(t);
+        if (disposed || k < 0 || tabs.length < 2) return;
+        const kept = { id: t.id, url: tidy(t.url), title: t.title, history: t.history, zoom: t.zoom, scroll: place || t.place || t.scroll, before: t.before, after: t.after, icon: t.icon };
+        if (onTabOut(kept, at)) removeTab(tabs.indexOf(t), 'moved');
+      });
+    }
+    function moveTab(from, to) {
+      if (disposed || from === to || from < 0 || to < 0 || from >= tabs.length || to >= tabs.length) return;
+      const shownTab = st();
+      const [t] = tabs.splice(from, 1);
+      tabs.splice(to, 0, t);
+      cur = tabs.indexOf(shownTab);
+      renderStrip();
+      emitTabs();
+    }
+
+    /* ---------- find in page ---------- */
+    function runFind(forward) {
+      const t = st();
+      const q = fq.value;
+      if (!q) {
+        stopFind('clearSelection');
+        return;
+      }
+      if (t.guestId == null) return;
+      const again = q === findText && findTab === t;
+      findText = q;
+      findTab = t;
+      t.wv.send('flow:stop-restore');
+      findReq = t.wv.findInPage(q, { forward, findNext: !again });
+    }
+    function stopFind(action) {
+      if (findTab && findTab.guestId != null && findText) findTab.wv.stopFindInPage(action);
+      findText = '';
+      findTab = null;
+      fn.textContent = '';
+    }
+    function openFind() {
+      if (st().guestId == null) return;
+      find.classList.add('on');
+      fq.focus();
+      fq.select();
+      if (fq.value && (fq.value !== findText || findTab !== st())) runFind(true);
+    }
+    function closeFind(focusPage) {
+      find.classList.remove('on');
+      stopFind('keepSelection');
+      if (focusPage !== false) focusTab(st());
+    }
+
+    /* ---------- clip and save ---------- */
+    function flashHint(msg, ms = 1800) {
+      hint.textContent = msg;
+      hint.classList.add('on');
+      clearTimeout(hintTimer);
+      hintTimer = setTimeout(() => hint.classList.remove('on'), ms);
+    }
+    function clipped(t, text) {
+      onClip(text, tidy(t.url), t.id);
+      return text;
+    }
+    function clip() {
+      const t = st();
+      if (t.guestId == null || disposed) return Promise.resolve('');
+      return t.wv.executeJavaScript(SELECTION_JS).then((r) => {
+        if (disposed) return '';
+        const text = String((r && r.text) || '').trim();
+        if (text) return clipped(t, text);
+        if (r && r.framed) flashHint('flow cannot read a selection in this part of the page');
+        else flashHint('select text on the page first');
+        return '';
+      }, (e) => {
+        console.error('flow page: could not read the selection', e);
+        flashHint('could not read the selection');
+        return '';
+      });
+    }
+
+    // What a tab's page says it is about ('' when it says nothing), or null when it has no live page, the read fails or
+    // it cannot say within 1.5 s.
+    // Whether a read of a tab's page that started at document `docs` failed while that page was still there: a tab
+    // closed or gone to another page in the meantime leaves nothing to say.
+    const stillThere = (t, docs) => !disposed && tabs.includes(t) && t.guestId != null && t.docs === docs;
+
+    function aboutOf(t) {
+      if (t.guestId == null) return Promise.resolve(null);
+      const docs = t.docs;
+      return Promise.race([
+        t.wv.executeJavaScript(ABOUT_JS).then((a) => String(a || ''), (e) => {
+          if (stillThere(t, docs)) console.warn('flow page: could not read what the page is about', e);
+          return null;
+        }),
+        new Promise((r) => setTimeout(() => r(null), 1500)),
+      ]);
+    }
+
+    /* The star (and ⌘D): saves the shown page into this workspace, or takes it out again. */
+    async function save() {
+      const t = st();
+      if (disposed || !saved) return null;
+      if (!t.url || !LOADABLE_RE.test(t.url)) {
+        flashHint('open a page to save it');
+        return null;
+      }
+      const u = tidy(t.url);
+      const have = saved.find(u);
+      if (have) {
+        saved.remove(have.id);
+        renderStar();
+        return null;
+      }
+      const about = await aboutOf(t);
+      if (disposed) return null;
+      const entry = saved.save({ url: u, title: t.title || display(u), about: about || '' });
+      renderStar();
+      return entry;
+    }
+
+    /* ---------- the camera and microphone control ---------- */
+    let mediaMenu = null;
+    function closeMediaMenu() {
+      if (mediaMenu) { mediaMenu.remove(); mediaMenu = null; }
+    }
+    let mediaStateNow = null;
+    const macBox = el('div', 'pmacbox');
+    macBox.hidden = true;
+    function paintMedia(m) {
+      mediaStateNow = m;
+      const t = st();
+      if (m && m.live) t.using = { camera: (t.using && t.using.camera) || m.live.camera, microphone: (t.using && t.using.microphone) || m.live.microphone };
+      const held = t.using || {};
+      // The shield stays: while the site holds a device, while a device is refused (off, so the owner can lift it), while
+      // this page has been answered at all (an answer is the owner's standing decision, not something to hunt for again),
+      // and while its panel is open. It only goes once nothing was ever answered and nothing is held.
+      const answered = m && (m.camera !== 'ask' || m.microphone !== 'ask');
+      media.hidden = !(m && (held.camera || held.microphone || answered || mediaMenu));
+      shield.classList.toggle('on', !!(held.camera || held.microphone));
+      const macOff = m && m.mac && Object.entries(m.mac).filter(([, v]) => v === 'off').map(([d]) => d);
+      shield.title = macOff && macOff.length ? `camera and microphone (macOS has Flow's ${macOff.join(' and ')} off)` : 'camera and microphone';
+      if (mediaMenu) fillMediaMenu();
+      if (window.__mediaDebug) media.dataset.why = JSON.stringify({ held, answered: !!(m && (m.camera !== 'ask' || m.microphone !== 'ask')), menu: !!mediaMenu, m: !!m });
+    }
+    async function refreshMedia() {
+      const t = st();
+      if (disposed || t.guestId == null || typeof window.flow.pageMedia !== 'function') { paintMedia(null); return; }
+      if (t.wv && typeof t.wv.send === 'function') t.wv.send('flow:using-ask');
+      try { paintMedia(await window.flow.pageMedia(t.guestId)); } catch { await new Promise((r) => setTimeout(r, 400)); try { paintMedia(await window.flow.pageMedia(t.guestId)); } catch { paintMedia(null); } }
+    }
+    function fillMediaMenu() {
+      if (!mediaMenu) return;
+      const m = mediaStateNow;
+      for (const [device, label] of [['camera', 'Camera'], ['microphone', 'Microphone']]) {
+        const row = mediaMenu.querySelector(`[data-dev="${device}"]`);
+        if (!row) continue;
+        const state = (m && m[device]) || 'ask';
+        const on = state !== 'off';
+        const t2 = st();
+        const using = !!(t2 && t2.using && t2.using[device]);
+        row.querySelector('.pmstate').textContent = !on ? 'Off' : using ? 'Using now' : 'Allowed';
+        const sw = row.querySelector('.psw');
+        sw.classList.toggle('on', on);
+        sw.dataset.state = state;
+      }
+      const macOff = m && m.mac && Object.entries(m.mac).filter(([, v]) => v === 'off').map(([d]) => d[0].toUpperCase() + d.slice(1));
+      macBox.hidden = !macOff || !macOff.length;
+      macBox.textContent = macOff && macOff.length ? `macOS has Flow's ${macOff.join(' and ').toLowerCase()} off. Turn it on in System Settings > Privacy & Security, then here again.` : '';
+    }
+    function openMediaMenu() {
+      const t = st();
+      if (t.guestId == null) return;
+      if (mediaMenu) { closeMediaMenu(); return; }
+      const menu = el('div', 'pmenu');
+      menu.onmousedown = (e) => e.stopPropagation();
+      const head = el('div', 'pmhead');
+      let host = '';
+      try { host = new URL(t.url).hostname.replace(/^www\./, ''); } catch { host = t.url || ''; }
+      head.append(el('span', 'pmhost', host));
+      const x = el('button', 'pmx', '\u00d7');
+      x.type = 'button';
+      x.pick = () => closeMediaMenu();
+      head.append(x);
+      menu.append(head);
+      menu.append(el('div', 'pmconn', '\u{1F512} Connection is secure'));
+      for (const [device, label] of [['camera', 'Camera'], ['microphone', 'Microphone']]) {
+        const row = el('div', 'pmrow');
+        row.dataset.dev = device;
+        const name = el('div', 'pmname', label);
+        const state = el('div', 'pmstate', '');
+        const sw = el('span', 'psw');
+        sw.pick = async () => {
+          const next = sw.dataset.state === 'off' ? 'on' : 'off';
+          // Off cuts what the site already holds right now (the camera light goes out), then refuses its next ask.
+          // On lets it ask again; a site only gets the device back when it asks, as in Chrome.
+          sw.dataset.state = next;
+          sw.classList.toggle('on', next !== 'off');
+          // On must be answered before the device is reopened, or the site's request is still refused.
+          if (next === 'off' && t.wv && typeof t.wv.send === 'function') t.wv.send('flow:media-stop', device);
+          try { paintMedia(await window.flow.setPageMedia(t.guestId, device, next)); } catch (er) { console.warn('flow page: could not set the', device, er); }
+          if (next !== 'off' && t.wv && typeof t.wv.send === 'function') t.wv.send('flow:media-resume', device);
+        };
+        name.append(state);
+        row.append(name, sw);
+        menu.append(row);
+      }
+      const reset = el('button', 'pmreset', 'Reset permissions');
+      reset.type = 'button';
+      reset.pick = async () => {
+        try { await window.flow.setPageMedia(t.guestId, 'camera', 'ask'); paintMedia(await window.flow.setPageMedia(t.guestId, 'microphone', 'ask')); } catch (er) { console.warn('flow page: could not reset', er); }
+      };
+      menu.append(reset, macBox);
+      // Anchored to the bar, under the shield.
+      const a = addr.getBoundingClientRect();
+      menu.style.left = `${Math.max(6, Math.min(shield.getBoundingClientRect().left - a.left - 12, a.width - 260))}px`;
+      menu.style.top = `${a.height - 2}px`;
+      addr.append(menu);
+      mediaMenu = menu;
+      void fillMediaMenu();
+    }
+    // The menu is measured in window pixels, not the bar's; capture on the bar would take the row clicks first.
+    const onCaptured = (fn) => { document.addEventListener('mousedown', fn, true); listeners.push([document, 'mousedown', fn]); };
+    onCaptured((e) => {
+      if (!mediaMenu) return;
+      const hit = e.target.closest && e.target.closest('.pmx, .psw, .pmreset');
+      if (hit && mediaMenu.contains(hit)) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (hit.pick) hit.pick();
+        return;
+      }
+      if (!media.contains(e.target) && !(mediaMenu && mediaMenu.contains(e.target))) closeMediaMenu();
+    });
+
+    // A slow poll while a page is shown keeps "in use" honest: a device the site dropped disappears within a few seconds,
+    // and one it took between requests shows up. Only the shown tab is asked.
+    setInterval(() => { if (!disposed && !document.hidden && st().guestId != null) void refreshMedia(); }, 2500);
+    const offMedia = watchMedia(() => { void refreshMedia(); });
+
+    /* ---------- input ---------- */
+    [back, fwd, rel, star, clipBtn, plus, fPrev, fNext, fClose].forEach((b) => on(b, 'mousedown', (e) => e.preventDefault()));
+    on(back, 'click', () => api.back());
+    on(fwd, 'click', () => api.forward());
+    on(rel, 'click', () => api.reload());
+    on(star, 'click', () => { save(); });
+    on(clipBtn, 'click', () => { clip(); });
+    on(errR, 'click', retry);
+    on(askYes, 'click', () => answerAsk(true));
+    on(askNo, 'click', () => answerAsk(false));
+    on(login, 'submit', (e) => {
+      e.preventDefault();
+      answerLogin({ user: loginName.value, password: loginPass.value });
+    });
+    on(login, 'keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      answerLogin(null);
+    });
+    on(addr, 'focusin', () => onFocus());
+    on(find, 'focusin', () => onFocus());
+    on(strip, 'focusin', () => onFocus());
+
+    on(input, 'mousedown', () => { clickFocus = document.activeElement !== input; });
+    on(input, 'focus', () => {
+      dirty = false;
+      input.value = editable(st().url);
+      if (!clickFocus) input.select();
+    });
+    on(input, 'mouseup', () => {
+      if (clickFocus && input.selectionStart === input.selectionEnd) input.select();
+      clickFocus = false;
+    });
+    on(input, 'blur', () => {
+      dirty = false;
+      clickFocus = false;
+      input.value = display(st().url);
+    });
+    on(input, 'input', () => { dirty = true; });
+    on(input, 'keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        // A file tab's unchanged path is where it already is (a path would otherwise go to search).
+        if (!dirty && fileOf(st().url)) {
+          input.blur();
+          focusTab(st());
+          return;
+        }
+        const r = resolve(input.value);
+        if (!r || refuse(r)) return;
+        // ⌘- and ⌥-Enter put the address in a tab behind this one, ⇧-Enter in a page window of its own beside it.
+        if (e.metaKey || e.altKey || (e.shiftKey && onOpen)) {
+          dirty = false;
+          input.value = editable(st().url);
+          input.select();
+          if (e.metaKey || e.altKey) newTab(r.url, { show: false, after: cur });
+          else onOpen(r.url);
+          return;
+        }
+        go(st(), r);
+        input.blur();
+        focusTab(st());
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        if (dirty) {
+          dirty = false;
+          input.value = editable(st().url);
+          input.select();
+        } else {
+          input.blur();
+          focusTab(st());
+        }
+      }
+    });
+
+    on(fq, 'input', () => runFind(true));
+    on(fq, 'keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        runFind(!e.shiftKey);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeFind();
+      } else if (e.metaKey && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        runFind(!e.shiftKey);
+      }
+    });
+    on(fPrev, 'click', () => runFind(false));
+    on(fNext, 'click', () => runFind(true));
+    on(fClose, 'click', () => closeFind());
+
+    /* The saved pages on a new tab: a click opens one here (⌘-click or a middle click in a new tab); hovering one
+       shows what it is about. */
+    on(fresh, 'click', (e) => {
+      const row = e.target.closest('.pn-row');
+      if (!row) return;
+      const r = resolve(row.dataset.url);
+      if (!r) return;
+      if (e.metaKey || e.ctrlKey) newTab(r.url, { show: false, after: cur });
+      else go(st(), r);
+    });
+    on(fresh, 'auxclick', (e) => {
+      const row = e.button === 1 && e.target.closest('.pn-row');
+      if (row) newTab(row.dataset.url, { show: false, after: cur });
+    });
+    on(fresh, 'mouseover', (e) => {
+      const row = e.target.closest('.pn-row');
+      if (row) showCard(row);
+    });
+    on(fresh, 'mouseleave', hideCard);
+    on(fresh, 'scroll', hideCard);
+
+    /* The strip: a press shows a tab, dragging it sideways moves it, × or a middle click closes it. */
+    on(strip, 'mousedown', (e) => {
+      if (e.target.closest('button')) e.preventDefault();
+    });
+    on(plus, 'click', () => newTab(''));
+    on(strip, 'click', (e) => {
+      const x = e.target.closest('.pt-x');
+      if (x) closeTab([...strip.querySelectorAll('.ptab')].indexOf(x.parentElement));
+    });
+    on(strip, 'auxclick', (e) => {
+      const t = e.button === 1 && e.target.closest('.ptab');
+      if (t) closeTab([...strip.querySelectorAll('.ptab')].indexOf(t));
+    });
+    on(strip, 'contextmenu', (e) => {
+      const el1 = e.target.closest('.ptab');
+      const t = el1 && tabs.find((x) => x.stripEl === el1);
+      if (!t || !showMenu) return;
+      e.preventDefault();
+      // the tab's menu, not the window's: the app opens the window's own menu for a right-click anywhere in it
+      e.stopPropagation();
+      const items = [{ label: 'close', hint: '', run: () => closeTab(tabs.indexOf(t)) }];
+      if (onTabOut && t.url) items.unshift({ label: 'move to new window', hint: '', run: () => tabOut(t, null) });
+      showMenu(e, items);
+    });
+    on(strip, 'pointerdown', (e) => {
+      const t = e.target.closest('.ptab');
+      if (!t || e.button !== 0 || e.target.closest('.pt-x')) return;
+      const from = [...strip.querySelectorAll('.ptab')].indexOf(t);
+      selectTab(from);
+      const el0 = strip.querySelectorAll('.ptab')[from];
+      const tab = tabs[from];
+      const sx = e.clientX;
+      let moving = false;
+      let ghost = null;
+      const move = (ev) => {
+        if (!moving && Math.abs(ev.clientX - sx) < 5 && Math.abs(ev.clientY - e.clientY) < 5) return;
+        moving = true;
+        dragged = el0;
+        el0.classList.add('drag');
+        // pages would take the pointer from a tab dragged over them (as app.js's own drags keep them out of it)
+        document.body.classList.add('ptabdrag');
+        // Well above or below the strip, the tab follows the pointer on its way to a window of its own.
+        const r = strip.getBoundingClientRect();
+        const off = !!onTabOut && tab.url && (ev.clientY < r.top - 24 || ev.clientY > r.bottom + 24);
+        if (off && !ghost) {
+          ghost = el('div', 'ptghost', label(tab));
+          document.body.appendChild(ghost);
+        } else if (!off && ghost) {
+          ghost.remove();
+          ghost = null;
+        }
+        if (ghost) {
+          ghost.style.left = `${ev.clientX + 8}px`;
+          ghost.style.top = `${ev.clientY + 8}px`;
+          return;
+        }
+        for (const other of strip.querySelectorAll('.ptab')) {
+          if (other === el0) continue;
+          const r = other.getBoundingClientRect();
+          if (ev.clientX > r.left && ev.clientX < r.right) {
+            if (ev.clientX < r.left + r.width / 2) strip.insertBefore(el0, other);
+            else strip.insertBefore(el0, other.nextSibling);
+            break;
+          }
+        }
+      };
+      const up = (ev) => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        window.removeEventListener('pointercancel', up);
+        el0.classList.remove('drag');
+        document.body.classList.remove('ptabdrag');
+        dragged = null;
+        if (ghost) {
+          ghost.remove();
+          ghost = null;
+          renderStrip();
+          if (ev.type === 'pointerup') tabOut(tab, { x: ev.clientX, y: ev.clientY });
+          return;
+        }
+        if (moving) moveTab(tabs.findIndex((x) => x.stripEl === el0), [...strip.querySelectorAll('.ptab')].indexOf(el0));
+        renderStrip();
+      };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', up);
+      window.addEventListener('pointercancel', up);
+    });
+
+    /* ---------- start: the tabs from the saved state, else one tab ---------- */
+    const given = Array.isArray(o.tabs) && o.tabs.length ? o.tabs : [{ url: o.url || '', title: '' }];
+    for (const g of given) tabs.push(makeTab(g && g.url, g && g.title, g));
+    cur = Math.max(0, Math.min(tabs.length - 1, Number.isInteger(o.tab) ? o.tab : 0));
+    render();
+    // While the page shows, its tab's history and scroll are read every 10 s (and soon after a scroll or a
+    // navigation), so a quit or a crash loses at most that much.
+    const histTick = setInterval(() => {
+      if (visible && !disposed) refreshHistory(st());
+    }, 10000);
+    const idleTick = setInterval(() => {
+      stampSeen();
+      sleepIdle(unloadAfter);
+    }, Math.max(1000, Math.min(60000, unloadAfter / 4)));
+
+    const api = {
+      navigate(text) {
+        if (disposed) return;
+        const r = resolve(text);
+        if (r && !refuse(r)) go(st(), r);
+      },
+      back() {
+        step(st(), -1);
+      },
+      forward() {
+        step(st(), 1);
+      },
+      reload() {
+        const t = st();
+        if (disposed || !t.wv) return;
+        clearRecoveryHistory(t);
+        if (t.err && t.err.retry) {
+          retry();
+          return;
+        }
+        const wv = t.wv;
+        const request = ++t.reloadRequest;
+        if (t.guestId != null) keepPlace(t).then(() => {
+          if (disposed || !tabs.includes(t) || t.wv !== wv || t.reloadRequest !== request) return;
+          rememberGood(t, t.scroll);
+          t.reloading = true;
+          wv.reload();
+        });
+      },
+      /* ⌘+ ⌘- ⌘0 (menu actions page-zoom-in/out/reset): step 1, -1 or 0 for the shown tab, in Chrome's steps. */
+      zoom(step) {
+        const t = st();
+        if (disposed || t.guestId == null || typeof window.flow.zoomPage !== 'function') return Promise.resolve(null);
+        const dir = Math.sign(Number(step) || 0);
+        return window.flow.zoomPage(t.guestId, dir).then((level) => {
+          if (disposed) return level;
+          const was = t.zoom;
+          t.zoom = Math.abs(level) < 1e-9 ? 0 : level;
+          emitTabs();
+          // The page itself shows the new size; only a step that changed nothing says why.
+          if (dir && Math.abs(t.zoom - was) < 1e-9) ifShown(t, () => flashHint(dir > 0 ? 'the page is as large as it gets' : 'the page is as small as it gets'));
+          return level;
+        }, (e) => {
+          console.error('flow page: could not zoom the page', e);
+          return null;
+        });
+      },
+      /* Before the window closes (red light, ⌘W on the last tab): always yes, nothing is asked (owner, Nov 1 20:47). */
+      async confirmClose() {
+        return true;
+      },
+      /* Whether a page here guards unsaved typing: a window closing with one stays in the document, hidden, for
+         HOLD_MS, so its site can finish saving (a webview dies when it leaves the document). */
+      async guarded() {
+        if (disposed) return false;
+        return (await Promise.all(tabs.map((t) => guarded(t)))).some(Boolean);
+      },
+      focusAddress() {
+        if (disposed) return;
+        input.focus();
+        input.select();
+      },
+      find() {
+        if (!disposed) openFind();
+      },
+      clip,
+      save,
+      about(i) {
+        const t = tabs[Number.isInteger(i) ? i : cur];
+        return disposed || !t ? Promise.resolve('') : aboutOf(t).then((a) => a || '');
+      },
+      /* At quit: every live tab's back/forward history as Chromium has it, and where its page is scrolled right now
+         (kept with the tab and given back after a restart), so a scroll just made comes back. The tabs then go to the
+         app once more, changed or not, so its copy is page.js's own when it saves after this resolves. */
+      async flushHistory() {
+        if (disposed) return;
+        await Promise.all(tabs.filter((t) => t.guestId != null).map(keepPlace));
+        if (!disposed) emitTabs();
+      },
+      /* notes.js: the sentences quoted in the shown page's note, [{ text, note }]; [] clears them. */
+      setMarks(list, onFound) {
+        if (disposed) return;
+        const t = st();
+        t.onFound = typeof onFound === 'function' ? onFound : null;
+        t.marks = (Array.isArray(list) ? list : []).filter((m) => m && typeof m.text === 'string' && m.text.trim()).map((m) => ({ text: m.text, note: String(m.note || '') }));
+        t.marksPage = pageOf(t.url);
+        hideMark();
+        sendMarks(t);
+      },
+      /* Scrolls the shown page to a quoted sentence and flashes it: false when the page does not have it. opts.line: on a
+         text file's page, that line (1-based) exactly; opts.ms: how long it flashes. */
+      findQuote(text, opts) {
+        const t = st();
+        if (disposed || t.guestId == null) return Promise.resolve(false);
+        const id = ++quoteReq;
+        const o = opts && typeof opts === 'object' ? opts : {};
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            quoteWaits.delete(id);
+            console.warn('flow page: the page did not answer findQuote within 3 s');
+            resolve(false);
+          }, 3000);
+          quoteWaits.set(id, (found) => {
+            clearTimeout(timer);
+            quoteWaits.delete(id);
+            resolve(found);
+          });
+          t.wv.send('flow:find-quote', { id, text: String(text == null ? '' : text), line: Number(o.line) || 0, ms: Number(o.ms) || 0 });
+        });
+      },
+      /* After the owner renames a page (notes): the strip and the new-tab list show the new name. */
+      namesChanged() {
+        if (disposed) return;
+        renderStrip();
+        renderNew();
+      },
+      savedChanged() {
+        if (disposed) return;
+        renderStar();
+        renderNew();
+      },
+      newTab: (u = '', o2) => newTab(u, o2 || {}),
+      /* ⇧⌘] ⇧⌘[ and ⌃Tab ⌃⇧Tab: the next or previous tab, round the ends. */
+      stepTab(dir) {
+        if (!disposed && tabs.length > 1) selectTab((cur + (dir < 0 ? -1 : 1) + tabs.length) % tabs.length);
+      },
+      /* ⌘1-⌘8: that tab; ⌘9: the last. */
+      showTab(n) {
+        const i = n >= 9 ? tabs.length - 1 : n - 1;
+        if (!disposed && i >= 0 && i < tabs.length) selectTab(i);
+      },
+      /* A tab from another page window (dropped on this strip): it goes in at index, or last, and shows. */
+      adoptTab(kept, index) {
+        if (disposed || !kept || typeof kept.url !== 'string') return false;
+        const t = makeTab(kept.url, kept.title, kept);
+        const at = Number.isInteger(index) ? Math.max(0, Math.min(index, tabs.length)) : tabs.length;
+        tabs.splice(at, 0, t);
+        if (at <= cur) cur += 1;
+        selectTab(at, true);
+        return true;
+      },
+      /* The tabs unseen for at least after ms give up their pages now, as the idle check does after unloadAfter (the
+         app may ask sooner, under memory pressure): how many did. */
+      sleepTabs(after = 0) {
+        return disposed ? Promise.resolve(0) : sleepIdle(Math.max(0, Number(after) || 0));
+      },
+      /* ⇧⌘T: the last tab closed here comes back where it was, with its history and place. */
+      reopenTab() {
+        const c = closedTabs.pop();
+        if (disposed || !c) return false;
+        // still alive out of sight (hold): the same page, typing and all
+        const t = c.live || makeTab(c.kept.url, c.kept.title, c.kept);
+        clearTimeout(c.timer);
+        c.live = null;
+        const at = Math.min(c.at, tabs.length);
+        tabs.splice(at, 0, t);
+        if (at <= cur) cur += 1;
+        selectTab(at, true);
+        return true;
+      },
+      /* ⌘P: the shown page, or its PDF, through Chromium's own print. */
+      print() {
+        const t = st();
+        if (disposed || t.guestId == null) return;
+        t.wv.print().catch((e) => console.error('flow page: could not print the page', e));
+      },
+      closeTab,
+      selectTab: (i) => selectTab(i),
+      moveTab,
+      tabs: () => ({ tabs: snapshot(), tab: cur }),
+      /* The webContents ids of the tabs whose page is live, in strip order (main names pages by them, e.g. the quit
+         guard's list of pages with unsaved changes). */
+      guests: () => tabs.filter((t) => t.guestId != null).map((t) => t.guestId),
+      getURL: () => tidy(st().url),
+      getTitle: () => st().title,
+      isLoading: () => st().loading,
+      /* The app went to this page's window (its row, ⌘K, a link): the keys go to the shown tab's page, now or once its
+         webview is there (dropped if the owner presses or types elsewhere first); a new tab's go to its address line. */
+      focus() {
+        if (disposed) return;
+        const t = st();
+        if (!t.url) {
+          input.focus();
+          return;
+        }
+        focusTab(t);
+      },
+      setVisible(v) {
+        if (disposed) return;
+        if (!v) {
+          hideMark();
+          stampSeen();
+          if (visible) refreshHistory(st());
+          visible = false;
+          for (const t of tabs) setGuestVisible(t, false);
+          return;
+        }
+        visible = true;
+        cancelSleep(st());
+        for (const t of tabs) setGuestVisible(t, true);
+        shown = true;
+        createWebview(st());
+        layout();
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        unboundTabs.delete(unboundTab);
+        clearTimeout(hintTimer);
+        clearInterval(histTick);
+        clearInterval(idleTick);
+        dropPendingFocus();
+        ro.unobserve(pgv);
+        sizers.delete(pgv);
+        for (const t of tabs) dropTab(t);
+        for (const c of closedTabs) letGo(c);
+        listeners.forEach(([target, type, f]) => target.removeEventListener(type, f));
+        listeners.length = 0;
+        offMedia();
+        strip.remove();
+        addr.remove();
+        pgv.remove();
+      },
+    };
+    return api;
+  }
+
+  window.FlowPage = { mount };
+})();
+
