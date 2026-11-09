@@ -950,3 +950,955 @@
       t.err = null;
       stopRetry(t);
       ifShown(t, renderError);
+    }
+    function stopRetry(t) {
+      clearTimeout(t.retryTimer);
+      t.retryTimer = 0;
+      t.retryWait = 0;
+    }
+    function retry() {
+      const t = st();
+      const f = t.err && t.err.retry;
+      if (f) f();
+      else clearError(t);
+    }
+
+    /* getWebContentsId() throws until the guest is attached, which is certain by the first commit, failure or dom-ready. */
+    /* Puts the keyboard in a tab's page. A webview that has not attached yet would take the focus whenever it attaches,
+       and that focus brings its window to the front: so the focus waits for the attach and is dropped if the keys go
+       somewhere else first (the owner presses or types outside this page, or Flow puts them in another field). */
+    let pendingFocus = null;
+    function away(e) {
+      if (!container.contains(e.target)) dropPendingFocus();
+    }
+    function dropPendingFocus() {
+      if (!pendingFocus) return;
+      pendingFocus = null;
+      document.removeEventListener('pointerdown', away, true);
+      document.removeEventListener('keydown', away, true);
+      document.removeEventListener('focusin', away, true);
+    }
+    /* Electron lands a webview's focus in two steps, the second up to tens of ms later (far more on a busy machine).
+       When the owner went elsewhere before it landed (the keys to the address, a name field, ⌘K, or a press on another
+       window's title bar, which takes no keys), it gives them back there, and the page's window is not brought forward
+       for it; nor for a tab no longer shown. It waits for the landing, at most 5 s. */
+    function handBack(t) {
+      // a newer focus asked for this tab replaces the one still on its way
+      if (t.handing) t.handing.stop();
+      const wv = t.wv;
+      // the owner's last move counts: the keys to something else (to), or a press outside this page (away)
+      const h = { to: null, away: false, stop: null };
+      const moved = (e) => {
+        if (e.target === wv) return;
+        h.to = e.target;
+        h.away = false;
+      };
+      const pressed = (e) => {
+        if (container.contains(e.target)) return;
+        h.away = true;
+        h.to = null;
+      };
+      let timer = 0;
+      const stop = () => {
+        clearTimeout(timer);
+        document.removeEventListener('focusin', moved, true);
+        document.removeEventListener('pointerdown', pressed, true);
+        wv.removeEventListener('focus', landed);
+        if (t.handing === h) t.handing = null;
+      };
+      h.stop = stop;
+      // each step of the landing (the second can fire focus again a moment after the first)
+      const landed = () => {
+        if (h.to && h.to.isConnected) h.to.focus({ preventScroll: true });
+        else if (h.away || t !== st()) wv.blur();
+        clearTimeout(timer);
+        timer = setTimeout(stop, 150);
+      };
+      timer = setTimeout(stop, 5000);
+      t.handing = h;
+      document.addEventListener('focusin', moved, true);
+      document.addEventListener('pointerdown', pressed, true);
+      wv.addEventListener('focus', landed);
+    }
+    function focusTab(t) {
+      dropPendingFocus();
+      if (disposed || !t.url) return;
+      if (t.guestId != null) {
+        // Only a webview that did not have the keys gets the late focus; one that had them gets none, and a later
+        // focus (the owner's click into the page) must keep the keys there.
+        const had = document.activeElement === t.wv;
+        t.wv.focus();
+        if (!had) handBack(t);
+        return;
+      }
+      pendingFocus = t;
+      document.addEventListener('pointerdown', away, true);
+      document.addEventListener('keydown', away, true);
+      document.addEventListener('focusin', away, true);
+    }
+
+    /* A webview's id once Electron has attached its guest. The guest's first events can come before that (a first
+       address that is a download from a server this close), and getWebContentsId then throws: bind tries again shortly,
+       and does what that event could not (a download-only load leaves no later event to bind on). */
+    function guestIdOf(wv) {
+      try {
+        return wv.getWebContentsId();
+      } catch (e) {
+        if (/must be attached to the DOM/.test(String(e && e.message))) return null;
+        throw e;
+      }
+    }
+    function setGuestVisible(t, v) {
+      if (t.guestId == null || t.flowVisible === v || typeof window.flow.pageVisible !== 'function') return;
+      t.flowVisible = v;
+      window.flow.pageVisible(t.guestId, v);
+    }
+    function bind(t) {
+      if (t.guestId != null || !t.wv) return;
+      const id = guestIdOf(t.wv);
+      if (id == null) {
+        if ((t.bindTries = (t.bindTries || 0) + 1) > 100) {
+          if (t.bindTries === 101) console.warn('flow page: a webview was not attached within 5 s', t.url);
+          return;
+        }
+        if (!t.bindRetry) {
+          t.bindRetry = setTimeout(() => {
+            t.bindRetry = 0;
+            if (disposed || !tabs.includes(t)) return;
+            bind(t);
+            if (t.guestId != null && t.inflight && !t.wv.isLoading()) dropped(t);
+          }, 50);
+        }
+        return;
+      }
+      t.guestId = id;
+      t.flowVisible = null;
+      byGuest.set(t.guestId, t);
+      setGuestVisible(t, visible);
+      // After the event that bound it has done its part (a load that became a download is dropped first).
+      queueMicrotask(() => deliver(id, t));
+      if (t.steps && t.steps.length) queueMicrotask(() => nextStep(t));
+      if (pendingFocus === t) {
+        dropPendingFocus();
+        if (t === st()) {
+          t.wv.focus();
+          handBack(t);
+        }
+      }
+      if (t.zoom && typeof window.flow.setPageZoom === 'function') {
+        window.flow.setPageZoom(t.guestId, t.zoom).catch((e) => console.warn('flow page: could not set the page zoom', e));
+      }
+      if (t.pending) {
+        const u = t.pending;
+        t.pending = null;
+        load(t, u);
+      }
+    }
+
+    function load(t, u) {
+      t.inflight = true;
+      t.wv.loadURL(u).catch((e) => {
+        if (disposed || !t.wv) return;
+        // Network failures also arrive as did-fail-load, which draws the error state. -3 (a newer navigation, a
+        // download or an external app took over) and -2 (loading stopped without a page) are not page failures.
+        if (/\((-?\d+)\) loading '/.test(String(e && e.message))) return;
+        console.error('flow page: loadURL failed', u, e);
+        showError(t, 'this page could not be loaded', String((e && e.message) || e), () => load(t, u));
+      });
+    }
+
+    /* Only web addresses load in the page; mail links go to the mail app. Anything else keeps the page as it is. */
+    function refuse(r) {
+      if (/^mailto:/i.test(r.url)) {
+        window.flow.openExternal(r.url);
+        dirty = false;
+        showAddress();
+        if (document.activeElement === input) input.select();
+        return true;
+      }
+      if (LOADABLE_RE.test(r.url)) return false;
+      flashHint(CANNOT_OPEN);
+      return true;
+    }
+
+    function setIcon(t, u) {
+      if (u === t.icon) return;
+      t.icon = u;
+      rememberGood(t);
+      renderStrip();
+      emitTabs();
+    }
+    /* ‹ and ›. One pressed before the tab knows its page (its webview not bound yet, as right after a page of
+       another kind took its place) is held and runs at the bind, in order; never dropped (lead, Nov 2). */
+    // a swipe's lock lifts once its wheels (momentum included) have stopped this long
+    function swipeQuiet(t) {
+      clearTimeout(t.swipeTimer);
+      t.swipeTimer = setTimeout(() => { t.swipeLock = false; }, SWIPE_QUIET_MS);
+    }
+    /* The arrow of a two-finger swipe between pages, Chrome's HistoryOverlayController (chrome/browser/ui/cocoa/
+       history_overlay_controller.mm): from guest-preload.js 'flow:swipe' { dir, p } and 'flow:swipe-end' { dir, go }. A
+       black disc 140 px across, at the side the page would go (back at the left), centred on the page's height, comes in
+       by 70 px times p, half of it at most; its black goes from 25% to 65% with p, and once p is 1 (far enough) it is 75%
+       and 10 px taller. Only where ‹ or › can go that way. When the fingers lift it fades in 0.4 s, after going back or
+       forward once as ‹ and › do if p was 1. */
+    let swipeHide = 0;
+    function swipeArrow(t, end, a) {
+      const dir = a && (a.dir === -1 || a.dir === 1) ? a.dir : 0;
+      const can = !!dir && t === st() && !(dir < 0 ? back : fwd).classList.contains('off');
+      clearTimeout(swipeHide);
+      if (end) {
+        if (can && a.go && !t.swipeLock) {
+          // one swipe goes one page: wheels still coming in hold the lock (swipeQuiet)
+          t.swipeLock = true;
+          swipeQuiet(t);
+          step(t, dir);
+        }
+        swipeGone();
+        return;
+      }
+      if (!can) { swipeGone(); return; }
+      const p = Math.max(0, Math.min(1, +a.p || 0)), done = p >= 1, h = done ? 150 : 140;
+      swipeEl.classList.toggle('r', dir > 0);
+      swipeEl.classList.remove('gone');
+      swipeEl.classList.add('on');
+      Object.assign(swipeEl.style, { height: `${h}px`, marginTop: `${-h / 2}px`, background: `rgba(0,0,0,${done ? 0.75 : Math.min(0.65, Math.max(p, 0.25))})`,
+        transform: `translateX(${(dir > 0 ? -1 : 1) * Math.min(70 * p, 70)}px)` });
+      // a page that went away mid-swipe never ends it
+      swipeHide = setTimeout(swipeGone, 10000);
+    }
+    function swipeGone() {
+      if (!swipeEl.classList.contains('on') || swipeEl.classList.contains('gone')) return;
+      swipeEl.classList.add('gone');
+      setTimeout(() => { if (swipeEl.classList.contains('gone')) swipeEl.classList.remove('on', 'gone'); }, 400);
+    }
+    function step(t, dir) {
+      if (disposed || !t) return;
+      t.reloadRequest += 1;
+      t.recovering = false;
+      t.reloading = false;
+      clearRecoveryHistory(t);
+      clearError(t);
+      if (t.guestId == null) {
+        if (t.wv || t.restoring) (t.steps || (t.steps = [])).push(dir);
+        return;
+      }
+      if (dir < 0) {
+        if (!t.wv.canGoBack()) {
+          if (t.before.length) cross(t, t.after, () => t.before.pop());
+          return;
+        }
+        t.wv.goBack();
+        return;
+      }
+      if (!t.wv.canGoForward()) {
+        if (t.after.length) cross(t, t.before, () => t.after.pop());
+        return;
+      }
+      t.wv.goForward();
+    }
+    // the next held step, once the tab knows its page (at the bind, and after each step lands)
+    function nextStep(t) {
+      if (!t.steps || !t.steps.length || t.guestId == null || disposed || !tabs.includes(t)) return;
+      step(t, t.steps.shift());
+    }
+
+    function go(t, r) {
+      t.reloadRequest += 1;
+      t.recovering = false;
+      t.reloading = false;
+      clearRecoveryHistory(t);
+      clearError(t);
+      // an address the owner gave supersedes ‹ and › still held for this tab
+      if (t.steps) t.steps.length = 0;
+      if (t.wv && REPORT_RE.test(r.url) !== t.report) {
+        cross(t, t.before, () => {
+          t.after.length = 0;
+          return { url: r.url };
+        });
+        return;
+      }
+      t.typed = r.kind === 'host' ? r : null;
+      t.url = r.url;
+      if (t === st()) {
+        dirty = false;
+        showAddress();
+        renderStar();
+        renderNew();
+      }
+      emitTabs();
+      if (!t.wv) {
+        createWebview(t);
+        return;
+      }
+      if (t.guestId == null) {
+        t.pending = r.url;
+        return;
+      }
+      load(t, r.url);
+    }
+
+    /* A tab going between a report and any other page gets a new webview (REPORT_RE), once the page it leaves has let
+       it go. Where it was is kept on that side (keep), so back or forward across the line loads that page again. */
+    function cross(t, keep, next) {
+      const keys = container.contains(document.activeElement);
+      Promise.all([guarded(t), refreshHistory(t), scrollNow(t)]).then(([unsaved, , at]) => {
+        const to = disposed || !tabs.includes(t) ? null : next();
+        if (!to) return;
+        keep.push({ url: t.url, title: t.title, history: t.history, scroll: at || t.place || null });
+        if (unsaved) park(t);
+        dropTab(t);
+        clearError(t);
+        if (t.login) {
+          t.login = null;
+          ifShown(t, renderLogin);
+        }
+        setLoading(t, false);
+        Object.assign(t, { url: to.url, title: to.title || '', history: to.history || null, historyJSON: to.history ? JSON.stringify(to.history) : '', navAt: null, scroll: to.scroll || null,
+          place: null, restored: false, committed: '', inflight: false, typed: null, selection: false });
+        ifShown(t, render);
+        createWebview(t);
+        emitTabs();
+        if (keys && t === st()) focusTab(t);
+      });
+    }
+
+    function failed(t, code, failedURL) {
+      const ty = t.typed;
+      t.typed = null;
+      if (ty && sameURL(failedURL, ty.url)) {
+        if (NOT_FOUND.has(code) && ty.bare) {
+          go(t, search(ty.text));
+          return;
+        }
+        if (ty.url.startsWith('https://') && (HTTP_FALLBACK.has(code) || (code <= -200 && code > -300))) {
+          go(t, { url: `http://${ty.url.slice(8)}`, kind: 'url', text: ty.text });
+          return;
+        }
+      }
+      if (SIGNIN_RE.test(failedURL || '')) {
+        cameBack(t, failedURL);
+        return;
+      }
+      const good = t.good;
+      const keep = !!good && (!!(t.err && t.err.recover) || t.recovering || t.reloading);
+      t.inflight = false;
+      t.reloading = false;
+      t.recovering = false;
+      if (keep) {
+        Object.assign(t, {
+          url: good.url,
+          title: good.title,
+          icon: good.icon,
+          history: validHistory(good.history),
+          historyJSON: good.history ? JSON.stringify(good.history) : '',
+          navAt: good.history ? { index: good.history.index, length: good.history.entries.length } : t.navAt,
+          scroll: scrollOf(good.scroll),
+          zoom: good.zoom,
+        });
+      } else {
+        if (failedURL) t.url = failedURL;
+        if (!t.titleSince) t.title = '';
+      }
+      ifShown(t, () => {
+        showAddress();
+        updateNav();
+        renderStar();
+      });
+      showError(t, plainError(code), display(t.url), () => {
+        if (keep) recoverFailed(t);
+        else {
+          clearError(t);
+          load(t, t.url);
+        }
+      }, keep);
+      if (keep && NETWORK_DOWN.has(code)) retryLater(t);
+      emitTabs();
+      ifShown(t, () => onNavigate({ url: tidy(t.url), title: t.title }));
+    }
+
+    /* What a sign-in brought back to a port no program listened on, in place of the failed page: every parameter but the
+       state, as text. ⌘R and reload send it to the port again. */
+    function cameBack(t, u) {
+      const url = new URL(u);
+      const error = url.searchParams.has('error');
+      stopRetry(t);
+      t.inflight = false;
+      t.reloading = false;
+      t.recovering = false;
+      t.url = u;
+      t.title = error ? 'sign-in failed' : 'signed in';
+      ifShown(t, () => {
+        showAddress();
+        updateNav();
+        renderStar();
+      });
+      const came = [...url.searchParams].filter(([k]) => k !== 'state').map(([k, v]) => [k, v.slice(0, 300)]);
+      showError(t, error ? 'the sign-in came back with an error' : 'the sign-in came back', `${url.pathname} on port ${url.port}`, () => {
+        clearError(t);
+        load(t, t.url);
+      }, false, came);
+      emitTabs();
+      ifShown(t, () => onNavigate({ url: tidy(t.url), title: t.title }));
+    }
+
+    /* A navigation that stops without a commit or a failure (a download, a 204, a link to another app, a page that
+       would not unload) leaves the page where it was: the address goes back to it. */
+    function blankTab(t) {
+      t.url = '';
+      t.title = '';
+      t.typed = null;
+      ifShown(t, () => {
+        render();
+        onTitle('');
+      });
+      emitTabs();
+    }
+    function dropped(t) {
+      t.inflight = false;
+      t.typed = null;
+      const was = t.wv.getURL();
+      if (!was || was === 'about:blank' || was === t.url) return;
+      t.url = was;
+      ifShown(t, () => {
+        showAddress();
+        renderStar();
+      });
+      emitTabs();
+    }
+
+    function mergeRecoveredHistory(current, saved) {
+      if (!saved || current.index !== saved.index || current.entries.length !== saved.entries.length) return null;
+      return {
+        index: current.index,
+        entries: current.entries.map((e, i) => samePath(e.url, saved.entries[i].url) ? { ...e, url: saved.entries[i].url } : e),
+      };
+    }
+    /* A tab's back/forward history with Chromium's page state (scroll, form values), as main reads it. */
+    function refreshHistory(t, recovery) {
+      clearTimeout(t.histTimer);
+      t.histTimer = 0;
+      if (disposed || t.guestId == null || typeof window.flow.pageHistory !== 'function') return Promise.resolve();
+      const docs = t.docs;
+      const wv = t.wv;
+      return window.flow.pageHistory(t.guestId).then(async (h) => {
+        if (disposed || !tabs.includes(t) || t.docs !== docs || t.wv !== wv || (recovery && t.recoverHistory !== recovery)) return;
+        // where the tab is, for ‹ and ›, on any page; only an http(s) history is kept for a restart (validHistory)
+        const at = h && Number.isInteger(h.index) && Array.isArray(h.entries) ? { index: h.index, length: h.entries.length } : null;
+        if (JSON.stringify(at) !== JSON.stringify(t.navAt || null)) {
+          t.navAt = at;
+          ifShown(t, updateNav);
+        }
+        let v = validHistory(h);
+        if (!v) return;
+        let recovered = recovery && recovery.history;
+        if (recovered) {
+          const merged = mergeRecoveredHistory(v, recovered);
+          if (merged) v = merged;
+          else {
+            clearRecoveryHistory(t);
+            recovered = null;
+            t.scroll = null;
+            t.place = null;
+            const active = v.entries[v.index];
+            if (active) {
+              t.url = active.url;
+              t.committed = active.url;
+              ifShown(t, () => {
+                showAddress();
+                renderStar();
+                onNavigate({ url: tidy(t.url), title: t.title });
+              });
+            }
+          }
+        }
+        const active = recovered && v.entries[v.index];
+        const currentURL = wv.getURL();
+        if (active && samePath(currentURL, active.url) && !sameURL(currentURL, active.url)) {
+          const replaced = await wv.executeJavaScript(`(() => { if (location.href !== ${JSON.stringify(currentURL)}) return false; history.replaceState(history.state, '', ${JSON.stringify(active.url)}); return true; })()`);
+          if (!replaced || disposed || !tabs.includes(t) || t.docs !== docs || t.wv !== wv || t.recoverHistory !== recovery) return;
+          t.url = active.url;
+          t.committed = active.url;
+          ifShown(t, showAddress);
+        }
+        const json = JSON.stringify(v);
+        if (json !== t.historyJSON) {
+          t.history = v;
+          t.historyJSON = json;
+          ifShown(t, updateNav);
+          emitTabs();
+        }
+        rememberGood(t);
+      }).catch((e) => {
+        if (stillThere(t, docs)) console.warn('flow page: could not read the page history', e);
+      });
+    }
+    /* Where a tab's page is scrolled right now, from its preload: Chromium records a scroll in the page's history only
+       about a second after it ends. null when it does not answer within 300 ms. */
+    function scrollNow(t) {
+      if (!t.wv || t.guestId == null) return Promise.resolve(null);
+      const id = ++scrollAskId;
+      return new Promise((resolve) => {
+        const end = (at) => {
+          clearTimeout(timer);
+          scrollAsks.delete(id);
+          resolve(at);
+        };
+        const timer = setTimeout(() => end(null), 300);
+        scrollAsks.set(id, end);
+        t.wv.send('flow:scroll-now', id);
+      });
+    }
+    // Where a tab's PDF is: Chromium's viewer keeps it in a frame only main can read; null for any other page.
+    function pdfPlace(t) {
+      if (typeof window.flow.pdfPlace !== 'function') return Promise.resolve(null);
+      const docs = t.docs;
+      return window.flow.pdfPlace(t.guestId).then((at) => at || null, (e) => {
+        if (stillThere(t, docs)) console.warn('flow page: could not read where the PDF is', e);
+        return null;
+      });
+    }
+    // A PDF's page has loaded: main closes its viewer's thumbnails pane and puts one kept from before a restart back.
+    function pdfShown(t) {
+      if (t.guestId == null || typeof window.flow.pdfShown !== 'function') return;
+      const at = t.pdfBack;
+      t.pdfBack = null;
+      const docs = t.docs;
+      window.flow.pdfShown(t.guestId, at).catch((e) => {
+        if (stillThere(t, docs)) console.warn('flow page: could not set up the PDF viewer', e);
+      }).then(() => {
+        if (t.docs === docs) t.putting = null;
+      });
+    }
+    function refreshSoon(t, ms) {
+      clearTimeout(t.histTimer);
+      t.histTimer = setTimeout(() => refreshHistory(t), ms);
+    }
+    function clearRecoveryHistory(t) {
+      const recovery = t.recoverHistory;
+      clearTimeout(t.recoverTimer);
+      if (recovery) clearTimeout(recovery.maxTimer);
+      t.recoverTimer = 0;
+      t.recoverHistory = null;
+    }
+    function stabilizeRecoveryHistory(t, recovery) {
+      if (t.recoverHistory !== recovery) return;
+      const left = recovery.deadline - Date.now();
+      if (left <= 0) { clearRecoveryHistory(t); return; }
+      clearTimeout(t.recoverTimer);
+      t.recoverTimer = setTimeout(() => {
+        if (t.recoverHistory === recovery) clearRecoveryHistory(t);
+      }, Math.min(RECOVER_STABILIZE_MS, left));
+    }
+    function repairRecoveryHistory(t) {
+      const recovery = t.recoverHistory;
+      if (!recovery || !recovery.stopped) return;
+      if (Date.now() >= recovery.deadline) { clearRecoveryHistory(t); return; }
+      if (recovery.busy) { recovery.again = true; return; }
+      recovery.busy = true;
+      recovery.again = false;
+      clearTimeout(t.recoverTimer);
+      t.recoverTimer = 0;
+      refreshHistory(t, recovery).finally(() => {
+        if (t.recoverHistory !== recovery) return;
+        recovery.busy = false;
+        if (Date.now() >= recovery.deadline) { clearRecoveryHistory(t); return; }
+        if (recovery.again) repairRecoveryHistory(t);
+        else stabilizeRecoveryHistory(t, recovery);
+      });
+    }
+    function recoverFailed(t) {
+      const good = t && t.good;
+      if (!good || !t.err || !t.err.recover || t.recovering || disposed || !tabs.includes(t)) return;
+      t.recovering = true;
+      dropTab(t);
+      Object.assign(t, {
+        url: good.url,
+        title: good.title,
+        icon: good.icon,
+        history: validHistory(good.history),
+        historyJSON: good.history ? JSON.stringify(good.history) : '',
+        navAt: good.history ? { index: good.history.index, length: good.history.entries.length } : null,
+        scroll: scrollOf(good.scroll),
+        zoom: good.zoom,
+        restored: false,
+        restoredFrom: '',
+        scrollBack: null,
+        pdfBack: null,
+        putting: null,
+        committed: '',
+        inflight: false,
+        typed: null,
+        recoverHistory: { history: validHistory(good.history), stopped: false, deadline: 0, maxTimer: 0, busy: false, again: false },
+        recoverTimer: 0,
+      });
+      ifShown(t, () => {
+        render();
+        onTitle(t.title);
+      });
+      emitTabs();
+      createWebview(t);
+    }
+    function online() {
+      for (const t of tabs) {
+        if (t.err && t.err.recover) recoverFailed(t);
+        else if (t.wentOffline) reloadAfterOffline(t);
+      }
+    }
+    on(window, 'online', online);
+    /* A page that was loaded when the connection went can go white on its own (Notion does when its sync fails), with no
+       failed load for Flow to see. Its place is kept now; when the connection is back a page that shows nothing reloads
+       there. One that still shows something is left alone: it reconnects by itself, and a reload would lose its state. */
+    function offline() {
+      for (const t of tabs) if (t.wv && t.guestId != null && !t.err && LOADABLE_RE.test(t.url)) t.wentOffline = { place: scrollOf(t.place) || scrollOf(t.scroll) };
+    }
+    on(window, 'offline', offline);
+    async function reloadAfterOffline(t) {
+      const was = t.wentOffline;
+      t.wentOffline = null;
+      const wv = t.wv;
+      if (!was || disposed || !wv || t.guestId == null || t.err) return;
+      if (!(await wv.executeJavaScript(BLANK_JS).catch(() => false))) return;
+      if (disposed || !tabs.includes(t) || t.wv !== wv || t.err) return;
+      t.reloadRequest += 1;
+      t.reloading = true;
+      if (was.place) {
+        t.restoredFrom = t.url;
+        t.scrollBack = was.place;
+        t.putting = was.place;
+      }
+      wv.reload();
+    }
+    /* A load that failed for want of the network tries again by itself, sooner first, as Chrome's error page does: a
+       loose connection, or a site that comes back, sends Flow no online event. */
+    function retryLater(t) {
+      clearTimeout(t.retryTimer);
+      t.retryWait = Math.min(RETRY_MAX_MS, t.retryWait ? t.retryWait * 2 : RETRY_FIRST_MS);
+      t.retryTimer = setTimeout(() => {
+        t.retryTimer = 0;
+        if (!disposed && tabs.includes(t) && t.err && t.err.recover) recoverFailed(t);
+      }, t.retryWait);
+    }
+
+    function createWebview(t) {
+      if (t.wv || t.restoring || disposed || !shown || t !== st() || !t.url || !LOADABLE_RE.test(t.url)) return;
+      // A tab kept from before a restart gets its back/forward history and scroll back: main restores them into the
+      // new webview instead of loading its address (Chromium restores only into a page that has loaded nothing).
+      if (t.history && !t.restored && typeof window.flow.restorePageNext === 'function') {
+        t.restoring = true;
+        t.restored = true;
+        // Main starts the restored load as the guest attaches, before this webview hears of it: its start and any
+        // redirect go unseen, so a first page that lands elsewhere than this address was redirected.
+        t.restoredFrom = t.url;
+        t.scrollBack = t.scroll;
+        t.pdfBack = t.scroll && t.scroll.pdf;
+        t.putting = t.scroll;
+        window.flow.restorePageNext(t.url, t.history).catch((e) => console.warn('flow page: main could not take the history to restore', e)).then(() => {
+          t.restoring = false;
+          if (tabs.includes(t)) createWebview(t);
+        });
+        return;
+      }
+      // One kept without a history Chromium can restore (a file's page: history holds web pages only) still gets the
+      // scroll read at the quit, once its page has loaded.
+      if (t.scroll && !t.restored) {
+        t.restored = true;
+        t.restoredFrom = t.url;
+        t.scrollBack = t.scroll;
+        t.pdfBack = t.scroll.pdf;
+        t.putting = t.scroll;
+      }
+      const wv = document.createElement('webview');
+      t.wv = wv;
+      wv.setAttribute('partition', 'persist:flow');
+      wv.setAttribute('allowpopups', '');
+      wv.setAttribute('src', t.url);
+      t.report = REPORT_RE.test(t.url);
+      t.inflight = true;
+      const tOn = (type, f) => {
+        wv.addEventListener(type, f);
+        t.mine.push([type, f]);
+      };
+      tOn('did-start-loading', () => setLoading(t, true));
+      tOn('media-started-playing', () => { t.playing = true; });
+      tOn('media-paused', () => { t.playing = false; });
+      tOn('did-stop-loading', () => {
+        void refreshMedia();
+        setLoading(t, false);
+        bind(t);
+        reportPage(t);
+        if (t.inflight && t.guestId != null && !wv.isLoading()) dropped(t);
+        if (t.recoverHistory && !t.err) {
+          if (!t.recoverHistory.stopped) {
+            const recovery = t.recoverHistory;
+            recovery.stopped = true;
+            recovery.deadline = Date.now() + RECOVER_MAX_MS;
+            recovery.maxTimer = setTimeout(() => {
+              if (t.recoverHistory === recovery) clearRecoveryHistory(t);
+            }, RECOVER_MAX_MS);
+          }
+          repairRecoveryHistory(t);
+        }
+        ifShown(t, updateNav);
+      });
+      tOn('dom-ready', () => {
+        bind(t);
+        sendMarks(t);
+        ifShown(t, updateNav);
+      });
+      tOn('did-start-navigation', (e) => {
+        if (!e.isMainFrame || e.isInPlace) return;
+        const recovery = t.recoverHistory;
+        const recovered = recovery && recovery.history;
+        const saved = recovered && recovered.entries[recovered.index];
+        if (saved && !samePath(e.url, saved.url)) clearRecoveryHistory(t);
+        t.reloading = !!t.good && sameURL(e.url, t.good.url);
+        // Main drops a sign-in the page leaves unanswered.
+        if (t.login) {
+          t.login = null;
+          ifShown(t, renderLogin);
+        }
+        t.titleSince = false;
+        t.nav = { url: e.url, redirected: false };
+        if (t.selfMove && tidy(t.selfMove.to) !== tidy(e.url)) t.selfMove = null;
+      });
+      tOn('did-redirect-navigation', (e) => {
+        if (e.isMainFrame && !e.isInPlace && t.nav) t.nav.redirected = true;
+      });
+      tOn('did-navigate', (e) => {
+        bind(t);
+        if (t.recovering && e.url === 'about:blank' && t.good && !sameURL(t.good.url, e.url)) return;
+        if (ERROR_PAGE_RE.test(e.url)) {
+          failed(t, -106, t.good ? t.good.url : t.url);
+          return;
+        }
+        const recovering = t.recovering;
+        const recovery = recovering ? t.recoverHistory : null;
+        let recovered = recovery && recovery.history;
+        const recoveredAt = recovered && recovered.entries[recovered.index];
+        if (recoveredAt && !samePath(e.url, recoveredAt.url)) {
+          clearRecoveryHistory(t);
+          recovered = null;
+        }
+        const exactURL = recoveredAt && recovered && samePath(e.url, recoveredAt.url) ? recoveredAt.url : '';
+        const moved = t.selfMove || (t.nav && t.nav.redirected ? { from: t.nav.url, how: 'server' } : null) ||
+          (!t.nav && t.restoredFrom ? { from: t.restoredFrom, how: 'server' } : null);
+        // The scroll kept at quit, for the page the tab came back to (not where a redirect took it). A recovered page
+        // may strip a query while it loads; it is still the page whose exact address and place Flow is putting back.
+        const restored = t.restoredFrom && (tidy(e.url) === tidy(t.restoredFrom) || (recovering && samePath(e.url, t.restoredFrom)));
+        if (t.scrollBack && restored) t.wv.send('flow:restore-scroll', t.scrollBack);
+        else t.putting = null;
+        if (t.pdfBack && !restored) t.pdfBack = null;
+        t.scrollBack = null;
+        t.scroll = null;
+        t.place = null;
+        t.selfMove = null;
+        t.nav = null;
+        t.restoredFrom = '';
+        if (moved) redirected(moved.from, e.url, moved.how);
+        const reload = recovering || e.url === t.committed;
+        // A reload keeps its history entry, and Chromium only reports a title that differs from the entry's, so an
+        // unchanged title never arrives again: keep it.
+        if (!t.titleSince && !reload) t.title = '';
+        t.committed = exactURL || e.url;
+        t.docs += 1;
+        const docs = t.docs;
+        t.selection = false;
+        t.url = exactURL || e.url;
+        t.inflight = false;
+        t.typed = null;
+        t.recovering = false;
+        t.reloading = false;
+        if (t.marks && pageOf(e.url) !== t.marksPage) t.marks = null;
+        ifShown(t, hideMark);
+        clearError(t);
+        // As in Chrome, another page closes the find bar; a reload keeps it, with a fresh count. Results of the old
+        // page's search can still arrive after this: the request id no longer matches.
+        if (findTab === t || (t === st() && find.classList.contains('on'))) {
+          if (reload) {
+            findText = '';
+            findReq = -1;
+            fn.textContent = '';
+          } else closeFind(false);
+        }
+        ifShown(t, () => {
+          showAddress();
+          updateNav();
+          renderStar();
+          renderView();
+          onNavigate({ url: tidy(t.url), title: t.title });
+        });
+        emitTabs();
+        if (!recovered) {
+          refreshHistory(t);
+          refreshSoon(t, 500);
+        }
+        nextStep(t);
+      });
+      tOn('did-navigate-in-page', (e) => {
+        if (!e.isMainFrame) return;
+        const recovery = t.recoverHistory;
+        const recovered = recovery && recovery.history;
+        const saved = recovered && recovered.entries[recovered.index];
+        const stabilizing = saved && samePath(e.url, saved.url);
+        if (!stabilizing) {
+          t.scroll = null;
+          t.place = null;
+          if (recovery) clearRecoveryHistory(t);
+        }
+        t.url = stabilizing ? saved.url : e.url;
+        t.inflight = false;
+        if (t.marks && pageOf(e.url) !== t.marksPage) {
+          t.marks = null;
+          t.wv.send('flow:marks', []);
+        } else sendMarks(t);
+        ifShown(t, hideMark);
+        ifShown(t, () => {
+          showAddress();
+          updateNav();
+          renderStar();
+          onNavigate({ url: tidy(t.url), title: t.title });
+        });
+        emitTabs();
+        if (stabilizing) {
+          if (recovery.stopped) repairRecoveryHistory(t);
+        } else {
+          refreshHistory(t);
+          refreshSoon(t, 500);
+        }
+      });
+      tOn('page-title-updated', (e) => {
+        if (t.err || t.recovering) return;
+        t.titleSince = true;
+        t.title = e.title || '';
+        rememberGood(t);
+        if (t.title) ifShown(t, () => onTitle(t.title));
+        renderStrip();
+        emitTabs();
+      });
+      tOn('did-fail-load', (e) => {
+        if (!e.isMainFrame || e.errorCode === ERR_ABORTED) return;
+        bind(t);
+        t.inflight = false;
+        failed(t, e.errorCode, e.validatedURL);
+      });
+      tOn('render-process-gone', (e) => {
+        const reason = (e.details && e.details.reason) || '';
+        t.inflight = false;
+        t.selection = false;
+        ifShown(t, updateNav);
+        setLoading(t, false);
+        showError(t, GONE[reason] || 'this page stopped working', display(t.url), () => wv.reload());
+      });
+      tOn('found-in-page', (e) => {
+        const r = e.result;
+        if (findTab !== t || !r || r.requestId !== findReq || r.matches == null) return;
+        fn.textContent = r.matches ? `${r.activeMatchOrdinal} of ${r.matches}` : 'no matches';
+      });
+      // a focus the owner already left (handBack gives the keys back): the window is not brought forward for it
+      tOn('focus', () => { if (t === st() && !(t.handing && (t.handing.to || t.handing.away))) onFocus(); });
+      tOn('page-favicon-updated', (e) => {
+        if (t.err || t.recovering) return;
+        const list = (e.favicons || []).filter((x) => typeof x === 'string');
+        const inline = list.find((x) => ICON_RE.test(x));
+        const at = list.find((x) => /^https?:/i.test(x));
+        if (inline || !at || t.guestId == null || typeof window.flow.pageIcon !== 'function') {
+          setIcon(t, inline || '');
+          return;
+        }
+        // an icon by address comes through the page's own session, inline: Flow's document never fetches from a site
+        const page = t.url;
+        window.flow.pageIcon(t.guestId, at).then((data) => {
+          if (!disposed && t.url === page) setIcon(t, typeof data === 'string' && ICON_RE.test(data) ? data : '');
+        }, (err) => console.warn('flow page: main could not get a page\'s icon', err));
+      });
+      // Flow's document only gets a click on the page when Chromium sent it to Flow instead (a webview just attached in
+      // a new window misses its first clicks), and the keys then stay out of the page. It goes on to the page.
+      let passing = false;
+      const passClick = (e) => {
+        // A trackpad tap or a pen arrives with pointerType 'touch' or 'pen'; those clicks still belong to the page.
+        // Only touch swipes that scroll are left to the browser's own handling.
+        if (!e.isTrusted || (e.pointerType !== 'mouse' && e.pointerType !== 'touch' && e.pointerType !== 'pen') || t.guestId == null || (e.type === 'pointerup' && !passing)) return;
+        passing = e.type === 'pointerdown';
+        // Flow's own focus for the press would take the keys back out of the page.
+        e.preventDefault();
+        if (passing) wv.focus();
+        const r = wv.getBoundingClientRect();
+        const s = wv.offsetWidth ? r.width / wv.offsetWidth : 1;
+        wv.sendInputEvent({
+          type: passing ? 'mouseDown' : 'mouseUp', x: Math.round((e.clientX - r.left) / s), y: Math.round((e.clientY - r.top) / s),
+          button: ['left', 'middle', 'right'][e.button] || 'left', clickCount: 1,
+          modifiers: [e.shiftKey && 'shift', e.ctrlKey && 'control', e.altKey && 'alt', e.metaKey && 'meta'].filter(Boolean),
+        }).catch((err) => console.error('flow page: a click could not be passed on to its page', err));
+      };
+      tOn('pointerdown', passClick);
+      tOn('pointerup', passClick);
+      // window.close() from the page (OAuth and "you can close this tab" pages): Electron destroys the guest.
+      tOn('close', () => closeSelf(t));
+      // The page's own preload reports pinches and wheels (it never sees a pinch). The pinch point is mapped into
+      // Flow's pixels; wheel deltas already match Flow's, since Chromium does not scale them for the transform.
+      tOn('ipc-message', (e) => {
+        const a = e.args && e.args[0];
+        if (e.channel === 'flow:mark-hover') {
+          showMark(t, a);
+          return;
+        }
+        if (e.channel === 'flow:probe-world') { media.dataset.probe = JSON.stringify(a); return; }
+        if (e.channel === 'flow:boot') { media.dataset.boot = String(a); window.__booted = (window.__booted || 0) + 1; return; }
+        if (e.channel === 'flow:using') {
+          t.using = { camera: !!(a && a.camera), microphone: !!(a && a.microphone) };
+          // Not refreshMedia() here: the guest reports twice a second and every report asked it again, so the page looped.
+          paintMedia(mediaStateNow || { camera: 'ask', microphone: 'ask', mac: {} });
+          return;
+        }
+        if (e.channel === 'flow:moved-self') {
+          if (!a || typeof a.from !== 'string' || typeof a.to !== 'string') return;
+          if (a.same) redirected(a.from, a.to, 'page');
+          // Under load this message can come after the tab committed the new address: it is reported now, and the page
+          // again if it was already reported there before notes knew it had moved.
+          else if (tidy(t.committed) === tidy(a.to)) {
+            redirected(a.from, a.to, 'page');
+            if (t.reported === tidy(t.url)) {
+              t.reported = '';
+              reportPage(t);
+            }
+          } else t.selfMove = { from: a.from, to: a.to, how: 'page' };
+          return;
+        }
+        if (e.channel === 'flow:selection') {
+          t.selection = a === true;
+          ifShown(t, updateNav);
+          return;
+        }
+        if (e.channel === 'flow:mark-click') {
+          if (a && typeof a.text === 'string') onMark(a.text);
+          return;
+        }
+        if (e.channel === 'flow:pdf') {
+          pdfShown(t);
+          return;
+        }
+        if (e.channel === 'flow:drag-done') {
+          onDragDone();
+          return;
+        }
+        if (e.channel === 'flow:scroll-now') {
+          const done = a && scrollAsks.get(a.id);
+          if (done) done(scrollOf(a));
+          return;
+        }
+        if (e.channel === 'flow:scrolled') {
+          const at = scrollOf(a);
+          if (at) {
+            t.place = at;
+            t.putting = null;
+            if (t.good) t.good.scroll = at;
+          }
+          return;
+        }
+        if (e.channel === 'flow:marks-found') {
+          if (t === st() && t.onFound && Array.isArray(a) && pageOf(t.url) === t.marksPage) t.onFound(a.filter((x) => typeof x === 'string'));
+          return;
+        }
+        if (e.channel === 'flow:find-quote') {
+          const done = a && quoteWaits.get(a.id);
+          if (done) done(!!a.found);
