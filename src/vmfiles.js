@@ -344,3 +344,349 @@ function remember(host, dir, hash, result) {
   seen.delete(k);
   seen.set(k, { hash, result });
   if (seen.size > SEEN_MAX) seen.delete(seen.keys().next().value);
+}
+
+// One pass of WATCH_SH for a folder nobody watches yet.
+async function listOnce(host, dir) {
+  const release = await slot(host);
+  try {
+    let child;
+    try {
+      child = await spawn(host, ['sh', '-c', WATCH_SH, 'sh', '1', '0', 'd', dir, ''], false);
+    } catch (e) {
+      console.error(`[flow] vmfiles ${host}: ${e.message}`);
+      return asked(dir, fail(UNREACHABLE));
+    }
+    children.add(child);
+    const out = [];
+    let err = '';
+    const code = await new Promise((resolve) => {
+      child.stdout.on('data', (b) => out.push(b));
+      child.stderr.on('data', (b) => { if (err.length < 4000) err += b; });
+      child.on('error', (e) => { err += e.message; });
+      child.on('close', resolve);
+    });
+    children.delete(child);
+    if (code === 255) return asked(dir, fail(UNREACHABLE));
+    let got = null;
+    try {
+      frames(Buffer.concat(out), (i, hash, result) => { got = { hash, result }; }, () => {});
+    } catch (e) {
+      return asked(dir, fail(e.message));
+    }
+    if (code !== 0 || !got) return asked(dir, fail(lastLine(err) || `the VM did not list it (exit ${code})`));
+    remember(host, dir, got.hash, asked(dir, got.result));
+    return asked(dir, got.result);
+  } finally {
+    release();
+  }
+}
+
+// One folder level, as files-main.js lists one on the Mac: { ok, dir, path, entries: [{ name, kind }], total } or
+// { ok: false, dir, error }. A folder being watched answers from what its loop last sent.
+async function list(host, dir) {
+  const h = checkHost(host);
+  const d = checkPath(dir);
+  const H = hosts.get(h);
+  const k = H && H.known.get(DIR + d);
+  if (k && (H.proc ? H.proc.keys.includes(DIR + d) : !!H.retry)) {
+    if (k.down) return asked(d, fail(k.down));
+    if (k.result) return k.result;
+  }
+  return listOnce(h, d);
+}
+
+// ---------- watching what windows show ----------
+
+/* dirs: [{ host, dir }] and [{ host, file }], every VM folder the window shows and every VM file it shows as a page
+   ([] when none). changed(host, dir) when a folder's names change, so the window lists it again; changed(host, file,
+   'file') when a file's size or time changes, it goes or it comes back, so its page can show it again. */
+function watch(senderId, dirs, changed) {
+  const want = new Map();
+  for (const x of Array.isArray(dirs) ? dirs : []) {
+    if (!x || !x.host) continue;
+    const h = checkHost(x.host);
+    if (!want.has(h)) want.set(h, new Set());
+    want.get(h).add(typeof x.file === 'string' ? FILE + checkPath(x.file) : DIR + checkPath(x.dir));
+  }
+  for (const H of hosts.values()) if (!want.has(H.host) && H.wants.delete(senderId)) schedule(H);
+  for (const [h, set] of want) {
+    let H = hosts.get(h);
+    if (!H) {
+      H = { host: h, wants: new Map(), known: new Map(), proc: null, starting: null, gen: 0, timer: null, retry: null,
+        failures: 0, error: null };
+      hosts.set(h, H);
+    }
+    H.wants.set(senderId, { keys: set, changed });
+    schedule(H);
+  }
+}
+
+// A window closed or stopped showing files.
+function stop(senderId) {
+  for (const H of hosts.values()) if (H.wants.delete(senderId)) schedule(H);
+}
+
+function tell(H, key) {
+  const p = key.slice(2);
+  for (const w of [...H.wants.values()]) {
+    if (!w.keys.has(key)) continue;
+    try {
+      if (key.startsWith(FILE)) w.changed(H.host, p, 'file');
+      else w.changed(H.host, p);
+    } catch (e) {
+      console.error(`[flow] vmfiles: telling a window that ${p} changed failed: ${e.message}`);
+    }
+  }
+}
+
+function wanted(H) {
+  const all = new Set();
+  for (const w of H.wants.values()) for (const k of w.keys) all.add(k);
+  return [...all].sort();
+}
+
+function schedule(H) {
+  if (H.timer) return;
+  H.timer = setTimeout(() => {
+    H.timer = null;
+    sync(H);
+  }, cfg.debounceMs);
+}
+
+function sync(H) {
+  const want = wanted(H);
+  for (const d of [...H.known.keys()]) if (!want.includes(d)) H.known.delete(d);
+  if (!want.length) {
+    stopLoop(H);
+    clearTimeout(H.retry);
+    H.retry = null;
+    if (hosts.get(H.host) === H) hosts.delete(H.host);
+    return;
+  }
+  const sig = want.join('\0');
+  if ((H.proc && H.proc.sig === sig) || H.starting === sig) return;
+  if (H.retry) {
+    // Backing off: the retry starts with what is wanted then; a folder added meanwhile says why it is empty.
+    for (const k of want) {
+      if (H.known.has(k) || !k.startsWith(DIR)) continue;
+      H.known.set(k, { hash: '', result: null, down: H.error });
+      tell(H, k);
+    }
+    return;
+  }
+  stopLoop(H);
+  start(H, want);
+}
+
+function stopLoop(H) {
+  H.gen++;
+  H.starting = null;
+  const P = H.proc;
+  if (!P) return;
+  H.proc = null;
+  clearTimeout(P.dog);
+  P.child.kill();
+}
+
+async function start(H, keys) {
+  const gen = ++H.gen;
+  const sig = keys.join('\0');
+  H.starting = sig;
+  const argv = ['sh', '-c', WATCH_SH, 'sh', String(cfg.tick), String(cfg.life)];
+  for (const key of keys) {
+    let k = H.known.get(key);
+    const s = key.startsWith(DIR) ? seen.get(keyOf(H.host, key.slice(2))) : null;
+    if (!k && s) H.known.set(key, (k = { hash: s.hash, result: s.result, down: null }));
+    argv.push(key.startsWith(FILE) ? 'f' : 'd', key.slice(2), (k && k.hash) || '');
+  }
+  let child;
+  try {
+    child = await spawn(H.host, argv, false);
+  } catch (e) {
+    if (gen === H.gen && hosts.get(H.host) === H) {
+      H.starting = null;
+      failed(H, keys, e.message, true);
+    }
+    return;
+  }
+  if (gen !== H.gen || hosts.get(H.host) !== H) {
+    child.kill();
+    return;
+  }
+  H.starting = null;
+  const P = { child, keys, sig, buf: Buffer.alloc(0), err: '', live: false, why: null, deaf: false, dog: null };
+  H.proc = P;
+  arm(H, P);
+  child.stdout.on('data', (b) => {
+    if (H.proc !== P) return;
+    arm(H, P);
+    feed(H, P, b);
+  });
+  child.stderr.on('data', (b) => { if (P.err.length < 4000) P.err += b; });
+  child.on('error', (e) => { P.why = P.why || e.message; });
+  child.on('close', (code) => ended(H, P, code));
+}
+
+// No byte for watchdogMs (three ticks and some): the connection is gone even if ssh has not noticed.
+function arm(H, P) {
+  clearTimeout(P.dog);
+  P.dog = setTimeout(() => {
+    if (H.proc !== P) return;
+    P.deaf = true;
+    P.child.kill();
+  }, cfg.watchdogMs);
+}
+
+function feed(H, P, chunk) {
+  P.buf = P.buf.length ? Buffer.concat([P.buf, chunk]) : chunk;
+  let used;
+  try {
+    used = frames(P.buf, (i, hash, result) => {
+      const key = P.keys[i];
+      if (key === undefined || key.startsWith(FILE) !== !result) throw new Error(`unexpected entry ${i} from the VM`);
+      if (result) listed(H, key, hash, asked(key.slice(2), result));
+      else touched(H, key, hash);
+    }, () => beat(H, P));
+  } catch (e) {
+    P.why = e.message;
+    P.buf = Buffer.alloc(0);
+    P.child.kill();
+    return;
+  }
+  P.buf = used ? P.buf.subarray(used) : P.buf;
+}
+
+function listed(H, key, hash, result) {
+  const k = H.known.get(key) || {};
+  k.hash = hash;
+  k.result = result;
+  k.down = null;
+  H.known.set(key, k);
+  tell(H, key);
+}
+
+// A file's first size and time are where watching starts, unless they differ from the copy its page shows (the file
+// changed between that fetch and this first look); after that, every change is told. A change makes every copy fetched
+// before it stale, so the page's reload fetches again even within FRESH_MS.
+function touched(H, key, hash) {
+  const k = H.known.get(key);
+  H.known.set(key, { hash });
+  const at = keyOf(H.host, path.posix.normalize(key.slice(2)));
+  const c = copies.get(at);
+  if (k && k.hash ? false : !c || `${c.size}:${c.mtime}` === hash) return;
+  changedAt.set(at, Date.now());
+  pending.delete(at);
+  away.delete(at);
+  tell(H, key);
+}
+
+// The first heartbeat of a loop: folders that said the VM was away and have not changed since show their listing again
+// (the loop sends only what changed), and a file whose page could not load while the VM was away is told, so it loads.
+function beat(H, P) {
+  if (P.live) return;
+  P.live = true;
+  H.failures = 0;
+  H.error = null;
+  for (const key of P.keys) {
+    if (key.startsWith(FILE)) {
+      if (away.delete(keyOf(H.host, path.posix.normalize(key.slice(2))))) tell(H, key);
+      continue;
+    }
+    const k = H.known.get(key);
+    if (k && k.down) {
+      k.down = null;
+      tell(H, key);
+    }
+  }
+}
+
+function ended(H, P, code) {
+  clearTimeout(P.dog);
+  if (H.proc !== P) return;
+  H.proc = null;
+  if (code === 0 && P.live && !P.why) {
+    const want = wanted(H);   // the loop reached its lifetime
+    if (want.length) start(H, want);
+    return;
+  }
+  const why = P.why || (P.deaf ? 'no answer from the VM' : lastLine(P.err) || `the VM file watch ended (exit ${code})`);
+  failed(H, P.keys, why, code === 255 || P.deaf);
+}
+
+function failed(H, keys, why, unreachable) {
+  if (!H.failures) console.error(`[flow] vmfiles ${H.host}: ${why}`);
+  H.failures++;
+  H.error = unreachable ? UNREACHABLE : why;
+  for (const key of keys) {
+    if (!key.startsWith(DIR)) continue;   // a file's page keeps showing its last copy
+    const k = H.known.get(key) || { hash: '', result: null };
+    k.down = H.error;
+    H.known.set(key, k);
+    tell(H, key);
+  }
+  clearTimeout(H.retry);
+  H.retry = setTimeout(() => {
+    H.retry = null;
+    const want = wanted(H);
+    if (want.length && hosts.get(H.host) === H) start(H, want);
+  }, Math.min(cfg.retryMaxMs, cfg.retryMs * 2 ** (H.failures - 1)));
+}
+
+// ---------- reading a file from the VM ----------
+
+// Runs FETCH_SH and hands its reply to h: h.head({ word } | { size, mtime, path }, stop) once, then h.data(buf, stop)
+// for the file's bytes. stop() ends the transfer early. Resolves when the process is gone.
+async function fetch(host, p, from, cap, h) {
+  const release = await slot(host);
+  try {
+    let child;
+    try {
+      child = await spawn(host, ['sh', '-c', FETCH_SH, 'sh', p, String(from), String(cap)], false);
+    } catch (e) {
+      console.error(`[flow] vmfiles ${host}: ${e.message}`);
+      return { problem: UNREACHABLE };
+    }
+    children.add(child);
+    return await new Promise((resolve) => {
+      let head = null;
+      let buf = Buffer.alloc(0);
+      let err = '';
+      let problem = null;
+      let stopped = false;
+      const stop = () => {
+        if (stopped) return;
+        stopped = true;
+        child.kill();
+      };
+      const hand = (fn) => {
+        try {
+          fn();
+        } catch (e) {
+          problem = problem || e.message;
+          stop();
+        }
+      };
+      child.stdout.on('data', (b) => {
+        if (stopped) return;
+        if (head) {
+          hand(() => h.data(b, stop));
+          return;
+        }
+        buf = buf.length ? Buffer.concat([buf, b]) : b;
+        if (buf.length > 16384 && buf.indexOf(10) < 0 && buf.indexOf(0, buf.indexOf(0) + 1) < 0) {
+          problem = 'unexpected output from the VM';
+          stop();
+          return;
+        }
+        if (buf.length >= 2 && buf[0] === 0x46 && buf[1] === 0x20) {
+          const z = buf.indexOf(0);
+          const z2 = z < 0 ? -1 : buf.indexOf(0, z + 1);
+          if (z2 < 0) return;
+          const text = buf.toString('utf8', 2, z);
+          const tab = text.indexOf('\t');
+          const [size, mtime] = text.slice(0, tab).split(' ');
+          head = { size: Number(size), mtime, path: buf.toString('utf8', z + 1, z2) };
+          homes.set(host, text.slice(tab + 1));
+          const rest = buf.subarray(z2 + 1);
+          buf = null;
