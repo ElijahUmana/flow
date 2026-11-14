@@ -1272,3 +1272,1277 @@ function renderNav() {
     const ws = WS[cur], line = pathOf(ws).slice(pathOf(WS[idx(SOLO)]).length - 1).map((n) => n.name).join(' › ');
     spacesEl.innerHTML = `<span class="sp on">${esc(line)}</span>`;
     document.title = pathOf(ws).map((n) => n.name).join(' › ');
+    return;
+  }
+  const here = WS[cur], hereTop = topOf(here), many = TOPS.filter(listed).length > 1;
+  const pill = (top, i) => {
+    const on = top === hereTop, at = on ? here : landing(top), sub = at !== top ? at : null;
+    return `<div class="sp${on ? ' on' : ''}" draggable="true" data-i="${i}" data-wsid="${esc(top.id)}"><span class="sn">${esc(top.name)}</span>${sub ? `<span class="sz">${on ? '›' : `<span class="szx" data-szx="${i}" title="back to ${esc(top.name)}">›</span>`} ${esc(sub.name)}</span>` : ''}<span class="pop" data-pop="${i}" title="open in its own window">⤢</span>${many ? `<button type="button" draggable="false" class="pillx" data-close-ws="${i}" aria-label="delete ${esc(top.name)}" title="delete ${esc(top.name)}">×</button>` : ''}</div>`;
+  };
+  spacesEl.innerHTML = '<div class="pills">' + TOPS.map((top, i) => (listed(top) ? pill(top, i) : '')).join('') + '</div>'
+    + '<button class="addws" id="addws" title="new workspace">+</button>';
+  const on = spacesEl.querySelector('.sp.on');
+  if (on) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+/* The top-level workspace a pill (or anything in it) stands for, by its id: a pill can be older than the list (made again
+   only after a press or a name being typed), and its place in the list may by then be another workspace's. */
+const pillWs = (el) => { const p = el && el.closest('.sp[data-wsid]'); return (p && TOPS.find((ws) => ws.id === p.dataset.wsid)) || null; };
+const PALETTE = [
+  ['#24304a', '#2f2446', '#121318'], ['#16323a', '#1d3a2f', '#10171a'], ['#3a2a17', '#33241a', '#17130f'],
+  ['#33203b', '#2a1c33', '#151018'], ['#1c2a45', '#1b2f4a', '#0f131b'], ['#2b2444', '#3b2236', '#141319'],
+];
+/* A new empty workspace. Inside another (like), it runs where that one runs (its folder, this Mac or the VM) and has its
+   look, as a sub-workspace did. */
+function newNode(name, like) {
+  const [a, b, c] = PALETTE[TOPS.length % PALETTE.length];
+  return {
+    id: newId('ws'), name, folder: like ? like.folder || '~' : '~',
+    ...(like && like.host ? { host: like.host } : {}), ...(like && like.hostFolder ? { hostFolder: like.hostFolder } : {}),
+    bg: like && like.bg ? like.bg : `radial-gradient(1100px 650px at 15% 10%, ${a} 0%, transparent 62%), radial-gradient(900px 600px at 90% 92%, ${b} 0%, transparent 60%), ${c}`,
+    closed: [], notes: [], saved: [], windows: [], children: [],
+  };
+}
+/* Puts a workspace made just now on the strip and shows it. */
+function showNew(ws) {
+  relist();
+  track.appendChild(buildWS(ws));
+  orderSections();
+  layout(ws);
+  jumpTo(cur);
+  goNode(ws);
+  return ws;
+}
+function addWorkspace(name) {
+  const ws = newNode(name, null);
+  TOPS.push(ws);
+  return showNew(ws);
+}
+/* + makes the workspace right away, empty, and puts its name into rename. */
+function newWorkspace() {
+  if (SOLO) return null;
+  const ws = addWorkspace('new workspace');
+  // named, it picks up a home folder of that name; flushNow first: files.list lists only folders of the saved state
+  renamePill(ws, (name) => {
+    if (!window.FlowWsMenu || ws.folder !== '~') return;
+    flushNow().then(() => window.FlowWsMenu.folderFor(name)).then((f) => { if (f && ws.folder === '~') { ws.folder = f; renderSidebar(); save(); } },
+      (err) => console.error('could not pick up the new workspace\'s folder', err));
+  });
+  return ws;
+}
+/* A new workspace inside parent, last among the ones already there; Flow goes there and its name opens for typing (in
+   the pill, as + does for a workspace). The tree changes only in the main window. */
+function addChild(parent, rename = true) {
+  if (SOLO || !parent || !WS.includes(parent)) return null;
+  const ws = newNode('new workspace', parent);
+  parent.children.push(ws);
+  showNew(ws);
+  if (rename) renamePill(ws);
+  return ws;
+}
+/* Reorders or nests (the sidebar's drag): ws becomes parentId's child (null: top level) at index, counted among that
+   parent's children as they are before the move. False when the tree refuses it (into itself or below itself). */
+function moveNode(ws, parentId, index) {
+  if (SOLO || !ws || !FlowTree.move(TOPS, ws.id, parentId == null ? null : parentId, index)) return false;
+  relist();
+  jumpTo(cur);
+  renderNav();
+  renderSidebar();
+  save();
+  return true;
+}
+async function popOut(wsId, frame) {
+  try {
+    await flushPages();
+  } catch (err) {
+    console.error('could not save before opening a window', err);
+    toast('could not save, so the new window did not open', 4000);
+    return;
+  }
+  flow.openWindow('solo=' + encodeURIComponent(wsId), frame);
+}
+
+
+/* ---------- undo for the board (owner, Nov 7: "undo say whatever last action that was say taken and it sort of like
+   auto repalys that back") ---------- */
+/* ⌘Z and ⇧⌘Z, and Edit > Undo and Redo, take back and put again what the hands last did to the board: a window moved,
+   resized, filled, parked, made, closed, reopened, sent to another workspace, an arrange. The screen goes back to the
+   workspace it was done in, the view to where it was unless the owner moved it since, and the windows
+   glide there, so the undo is seen. A step covers only the windows and notes it changed. Typing since then (a note, a
+   field, a terminal) keeps ⌘Z for the text, and a workspace closed since keeps it for that (the silent undo above). A
+   page that has the keys undoes in itself: main sends Edit > Undo to it. Kept for this window's run. */
+const BOARD_STEPS = 50;
+const boardPast = [], boardFuture = [];
+let boardDepth = 0, boardReplaying = false, editAt = -Infinity, boardLast = { t: -Infinity, by: '' };
+const boardGeo = (w) => ({ x: w.x, y: w.y, w: w.w, h: w.h, max: w.max ? { ...w.max } : null, pin: !!w.pin });
+const boardView = (ws) => ({ pan: ws.pan || 0, panY: ws.panY || 0, zoom: ws.zoom || 1 });
+const boardArrange = (o) => JSON.stringify((o && o.arrange) || null);
+/* The board an arrange record key names: on the tree each workspace node keeps its own arrange record. */
+const boardHolder = (key) => WS.find((x) => x.id === key.split('\u0000')[0]) || null;
+const boardWinKey = (e) => (e ? JSON.stringify([e.ws, e.list, e.g], (_k, v) => (typeof v === 'number' ? Math.round(v * 1000) / 1000 : v)) : '');
+const boardNoteKey = (e) => (e ? JSON.stringify([e.ws, e.parent]) : '');
+const boardZoneKey = (ws) => JSON.stringify((ws.zones || []).map((zn) => [zn.id, zn.parent || null]));
+function boardSnap() {
+  const wins = new Map(), notes = new Map(), views = new Map(), arranges = new Map(), zones = new Map();
+  WS.forEach((ws) => {
+    const note = (w) => (w.noteId ? noteById(ws, w.noteId) || null : null);
+    ws.windows.forEach((w, i) => wins.set(w.id, { ws: ws.id, list: 'windows', i, g: boardGeo(w), ref: w, note: note(w) }));
+    ws.closed.forEach((w, i) => wins.set(w.id, { ws: ws.id, list: 'closed', i, g: boardGeo(w), ref: w, note: null }));
+    ws.notes.forEach((n, i) => notes.set(n.id, { ws: ws.id, i, parent: n.parent || null, ref: n }));
+    views.set(ws.id, boardView(ws));
+    arranges.set(ws.id, boardArrange(ws));
+    if (Array.isArray(ws.zones)) zones.set(ws.id, { key: boardZoneKey(ws), list: ws.zones.slice() });
+  });
+  return { wins, notes, views, arranges, zones, cur: WS[cur] ? WS[cur].id : null };
+}
+/* Runs one board action as one step. before: taken earlier, for an action that starts before it is known to be one
+   (a drag, a resize). Actions inside another, or an undo replaying, are part of that one. */
+function board(fn, before) {
+  if (boardReplaying || boardDepth) return fn();
+  const was = before || boardSnap();
+  boardDepth++;
+  try { return fn(); } finally { boardDepth--; boardDone(was); }
+}
+function boardDone(before) {
+  const after = boardSnap(), changed = (a, b, key) => [...new Set([...a.keys(), ...b.keys()])].filter((id) => key(a.get(id)) !== key(b.get(id)));
+  const wins = changed(before.wins, after.wins, boardWinKey), notes = changed(before.notes, after.notes, boardNoteKey);
+  const arranges = changed(before.arranges, after.arranges, (a) => a || 'null'), zones = changed(before.zones, after.zones, (z) => (z ? z.key : ''));
+  if (!wins.length && !notes.length && !arranges.length && !zones.length) return;
+  const keep = (s) => ({ ...s, wins: new Map(wins.filter((id) => s.wins.has(id)).map((id) => [id, s.wins.get(id)])),
+    notes: new Map(notes.filter((id) => s.notes.has(id)).map((id) => [id, s.notes.get(id)])) });
+  boardPast.push({ before: keep(before), after: keep(after), wins, notes, arranges, zones, t: performance.now() });
+  if (boardPast.length > BOARD_STEPS) boardPast.shift();
+  boardFuture.length = 0;
+}
+/* The next undo (or redo) is the board's when it has a step, unless the keys are in text typed in since that step (the
+   text's own undo comes first there) or a workspace closed since then can still come back. */
+function boardTurn(stack) {
+  const top = stack[stack.length - 1];
+  if (!top || dragging || closingNow()) return false;
+  if (workspaceClosedAt > top.t && workspaceUndoReady()) return false;
+  // space cut or added since (nav's own ⌘Z, the newer action) goes back first
+  if (stack === boardPast && nav.spaceUndoReady(top.t)) return false;
+  return top.t > editAt || !isEditingTarget(document.activeElement);
+}
+/* by: 'key' or 'menu'. One ⌘Z can reach this window both as a key and as Edit > Undo: the second is the same press. */
+function boardStep(back, by) {
+  const now = performance.now();
+  if (boardLast.by && boardLast.by !== by && now - boardLast.t < 400) return true;
+  if (back && !dragging && !closingNow()) {
+    // the space cut or added and the closed workspace keep their own undo; the newest of them and the board's step goes
+    // back first, and the keys in text keep the press only when something was typed there since (the board's rule)
+    const top = boardPast[boardPast.length - 1], topT = top ? top.t : -Infinity;
+    const closed = workspaceUndoReady() ? workspaceClosedAt : -Infinity, inText = isEditingTarget(document.activeElement);
+    if (nav.spaceUndoReady(Math.max(topT, closed)) && (nav.spaceUndoReady(editAt) || !inText)) {
+      undoSpace();
+      boardLast = { t: performance.now(), by };
+      return true;
+    }
+    if (closed > topT && (closed > editAt || !inText)) {
+      undoWorkspaceClose();
+      boardLast = { t: performance.now(), by };
+      return true;
+    }
+  }
+  const from = back ? boardPast : boardFuture, to = back ? boardFuture : boardPast;
+  let rec = null;
+  while (boardTurn(from)) {
+    const r = from.pop();
+    rec = boardLive(r, back ? r.after : r.before);
+    if (rec) break;
+  }
+  if (!rec) return false;
+  boardReplaying = true;
+  try {
+    boardApply(rec, back ? rec.before : rec.after, back ? rec.after : rec.before);
+  } catch (err) {
+    console.error('could not undo that on the board', err);
+  } finally {
+    boardReplaying = false;
+  }
+  rec.t = performance.now();
+  to.push(rec);
+  boardLast = { t: rec.t, by };
+  return true;
+}
+/* The part of step r still as it left it (O, the side it left): a window closed, deleted or moved again since stays as
+   it is now. null when nothing of it is. */
+function boardLive(r, O) {
+  const live = { ...r, wins: r.wins.filter((id) => boardNowWin(id) === boardWinKey(O.wins.get(id))),
+    notes: r.notes.filter((id) => boardNowNote(id) === boardNoteKey(O.notes.get(id))),
+    arranges: r.arranges.filter((k) => boardArrange(boardHolder(k)) === O.arranges.get(k)),
+    zones: r.zones.filter((id) => { const ws = WS.find((x) => x.id === id); return !!ws && boardZoneKey(ws) === O.zones.get(id).key; }) };
+  return live.wins.length || live.notes.length || live.arranges.length || live.zones.length ? live : null;
+}
+/* One given step taken back, the newest or an older one (the agent panel's undo on an action row): what is still as it
+   left it goes back, and steps after it stay as they are. The newest can then be put again with ⇧⌘Z, as after ⌘Z. */
+function boardUndo(r) {
+  const i = boardPast.indexOf(r);
+  if (i < 0 || dragging || closingNow()) return false;
+  boardPast.splice(i, 1);
+  const rec = boardLive(r, r.after);
+  if (!rec) return false;
+  boardReplaying = true;
+  try {
+    boardApply(rec, rec.before, rec.after);
+  } catch (err) {
+    console.error('could not undo that on the board', err);
+  } finally {
+    boardReplaying = false;
+  }
+  if (i === boardPast.length) {
+    rec.t = performance.now();
+    boardFuture.length = 0;
+    boardFuture.push(rec);
+  }
+  return true;
+}
+/* A plain note made by the step and written in since stays when the step is undone; a page's note goes or stays with
+   its window as closing decides (dropPageNote). */
+const boardKeepsNote = (n) => n.kind === 'page' || !!n.titleSet || !!(n.body && n.body.trim());
+function boardPutGeo(ws, w, g) {
+  Object.assign(w, { x: g.x, y: g.y, w: g.w, h: g.h });
+  w.max = g.max ? { ...g.max } : null;
+  if (g.pin) w.pin = true;
+  else delete w.pin;
+  const r = WIN.get(w.id);
+  if (r) r.cur = null;
+}
+function boardNowWin(id) {
+  const f = boardFind(id);
+  return f && f.list !== 'held' ? boardWinKey({ ws: f.ws.id, list: f.list, g: boardGeo(f.w) }) : '';
+}
+function boardNowNote(id) {
+  for (const ws of WS) { const n = noteById(ws, id); if (n) return boardNoteKey({ ws: ws.id, parent: n.parent || null }); }
+  return '';
+}
+function boardFind(id) {
+  for (const ws of WS) {
+    let i = ws.windows.findIndex((w) => w.id === id);
+    if (i >= 0) return { ws, list: 'windows', i, w: ws.windows[i] };
+    i = ws.closed.findIndex((w) => w.id === id);
+    if (i >= 0) return { ws, list: 'closed', i, w: ws.closed[i] };
+  }
+  const h = HELD.find((x) => x.w.id === id);
+  return h ? { ws: h.ws, list: 'held', h, w: h.w } : null;
+}
+/* Puts the board as S has it for the step's windows and notes; O is the other side, what is there now if nothing
+   moved since. */
+function boardApply(rec, S, O) {
+  const wsOf = (id) => WS.find((x) => x.id === id) || null;
+  const touched = new Set(), back = [];
+  rec.arranges.forEach((k) => { const o = boardHolder(k), a = S.arranges.get(k); if (!o) return; if (a && a !== 'null') o.arrange = JSON.parse(a); else delete o.arrange; });
+  // sub-workspaces made or removed by the step, before the windows that go into them or come out of them
+  rec.zones.forEach((id) => {
+    const ws = wsOf(id), zs = S.zones.get(id);
+    if (!ws || !zs) return;
+    if (ws.at && !zs.list.some((zn) => zn.id === ws.at)) showSpace(ws, null);
+    ws.zones = zs.list.slice();
+    touched.add(ws);
+  });
+  if (rec.zones.length) renderNav();
+  // notes first, so a window coming back finds its note
+  const noteAt = (id) => { for (const ws of WS) { const i = ws.notes.findIndex((n) => n.id === id); if (i >= 0) return { ws, i, n: ws.notes[i] }; } return null; };
+  rec.notes.forEach((id) => {
+    const t = S.notes.get(id), now = noteAt(id), to = t && wsOf(t.ws), n = now ? now.n : (t || O.notes.get(id)).ref;
+    if (!t && boardKeepsNote(n)) return;
+    if (t) { if (t.parent) n.parent = t.parent; else delete n.parent; }
+    if (now && now.ws === to) return;
+    if (now) now.ws.notes.splice(now.i, 1);
+    if (to) to.notes.splice(Math.min(t.i, to.notes.length), 0, n);
+  });
+  rec.wins.forEach((id) => {
+    const t = S.wins.get(id), now = boardFind(id), to = t && wsOf(t.ws);
+    if (!to) {
+      // made by the step: it closes as the red light closes it (a terminal goes to the closed list, its session on)
+      if (now && now.list === 'windows') { closeWin(now.ws, now.w); touched.add(now.ws); }
+      return;
+    }
+    const w = now ? now.w : t.ref;
+    if (now && now.list === 'windows' && now.ws === to && t.list === 'windows') {
+      boardPutGeo(to, w, t.g);
+      touched.add(to);
+      back.push({ ws: to, w });
+      return;
+    }
+    if (now && now.list === 'windows' && t.list === 'windows') { now.ws.windows.splice(now.i, 1); touched.add(now.ws); }
+    else if (now && now.list === 'windows') { removeWindow(now.ws, w); touched.add(now.ws); }
+    else if (now && now.list === 'closed') now.ws.closed.splice(now.i, 1);
+    else if (now && now.list === 'held') {
+      const h = now.h;
+      HELD.splice(HELD.indexOf(h), 1);
+      clearTimeout(h.timer);
+      if (t.list === 'windows' && h.ws === to) { h.r.el.classList.replace('held', 'win'); WIN.set(id, h.r); }
+      else { disposeBody(h.r); h.r.el.remove(); }
+    }
+    boardPutGeo(to, w, t.g);
+    if (t.list === 'closed') { to.closed.splice(Math.min(t.i, to.closed.length), 0, w); touched.add(to); return; }
+    // a window coming back whose note went after the step (a closed page's, once its site was done saving)
+    const nt = t.note || (O.wins.get(id) && O.wins.get(id).note);
+    if (w.noteId && !noteById(to, w.noteId) && nt && !noteAt(w.noteId)) to.notes.unshift(nt);
+    to.windows.splice(Math.min(t.i, to.windows.length), 0, w);
+    touched.add(to);
+    back.push({ ws: to, w });
+  });
+  touched.forEach((ws) => {
+    const canvas = canvasOf(ws);
+    ws.windows.forEach((w) => {
+      const r = WIN.get(w.id);
+      if (!canvas) { if (r) { disposeBody(r); r.el.remove(); WIN.delete(w.id); } return; }
+      if (!r) { buildWin(ws, w).classList.add('pop-in'); ensureBody(ws, w); return; }
+      if (r.el.parentElement !== canvas) {
+        canvas.appendChild(r.el);
+        if (r.page) { r.page.dispose(); r.page = null; r.vis = null; }
+        ensureBody(ws, w);
+      }
+    });
+    layout(ws);
+  });
+  // the screen where the step was done: its workspace, and its view unless the owner moved it since
+  const there = wsOf(S.cur);
+  if (there && WS[cur] !== there) go(WS.indexOf(there));
+  const ws = WS[cur], sv = ws && S.views.get(ws.id), ov = ws && O.views.get(ws.id);
+  syncVisible();
+  const live = ws && boardView(ws);
+  const same = (a, b) => !!a && !!b && Math.abs(a.pan - b.pan) < 0.01 && Math.abs(a.panY - b.panY) < 0.01 && Math.abs(a.zoom - b.zoom) < 0.0001;
+  const seen = back.filter((x) => x.ws === ws && WIN.get(x.w.id));
+  if (sv && same(live, ov)) {
+    ws.panY = sv.panY;
+    ws.zoom = sv.zoom;
+    nav.setPan(ws, (sv.pan / 100) * VW, true);
+  } else if (seen.length) {
+    const x = Math.min(...seen.map((s) => s.w.x)), y = Math.min(...seen.map((s) => s.w.y));
+    nav.reveal(ws, { x, y, w: Math.max(...seen.map((s) => s.w.x + s.w.w)) - x, h: Math.max(...seen.map((s) => s.w.y + s.w.h)) - y });
+  }
+  seen.forEach((s) => flash(WIN.get(s.w.id).el));
+  if (seen.length) bringFront(ws, seen[seen.length - 1].w);
+  fitSoon();
+  renderSidebar();
+  save();
+}
+/* ⌘Z and ⇧⌘Z before anything else has them (a note's or a terminal's own keys), when the board's step is the newest. */
+function boardKey(e) {
+  if (!e.metaKey || e.altKey || e.ctrlKey || e.key.toLowerCase() !== 'z') return;
+  if (!boardStep(!e.shiftKey, 'key')) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+}
+
+/* ---------- window actions ---------- */
+function addWindow(ws, w, at) {
+  // never smaller than the smallest of use, whatever placed it (a page window 0 wide drew as a 2 px line: owner, Nov 10)
+  const m = nav.ofUse(w.type);
+  if (!(w.w >= m.w)) w.w = m.w;
+  if (!(w.h >= m.h)) w.h = m.h;
+  if (at == null) ws.windows.push(w);
+  else ws.windows.splice(at, 0, w);
+  const el = buildWin(ws, w);
+  ensureBody(ws, w);
+  layout(ws);
+  el.classList.add('pop-in');
+  bringFront(ws, w);
+  syncVisible();
+  save();
+  return w;
+}
+function removeWindow(ws, w) {
+  const r = WIN.get(w.id);
+  window.FlowNotes.detach(w.id);
+  if (r) { disposeBody(r); r.el.remove(); WIN.delete(w.id); }
+  const i = ws.windows.indexOf(w);
+  if (i >= 0) ws.windows.splice(i, 1);
+  layout(ws);
+}
+/* Quitting, or closing this window, while pages here guard unsaved typing (main waits and names them): nothing is
+   asked and nothing comes into view; it goes on at once (owner, Nov 1 20:47). */
+function onUnsavedPages({ action } = {}) {
+  flow.closeAnyway(action);
+}
+/* The red light and ⌘W on a page's last tab: a page guarding unsaved changes asks Leave or Stay first. */
+function closeAsked(ws, w) {
+  const r = WIN.get(w.id);
+  if (!r || !r.page) { closeWin(ws, w); return; }
+  r.page.confirmClose().then((ok) => { if (ok && locate(w.id)) closeWin(ws, w); }, (err) => {
+    console.error(`could not ask ${w.id}'s page before closing it`, err);
+    toast(`could not close ${winTitle(ws, w)}: ${(err && err.message) || 'no reason given'}`, 5000);
+  });
+}
+function closeWin(ws, w) {
+  return board(() => closeWinNow(ws, w));
+}
+function closeWinNow(ws, w) {
+  const r = w.type === 'page' && WIN.get(w.id), was = { x: w.x, y: w.y, w: w.w, h: w.h }, sid = w.zone || null;
+  const front = !!(elOf(w) && elOf(w).classList.contains('front'));
+  if (r && r.page) holdWin(ws, w, r);
+  else removeWindow(ws, w);
+  if (arranger) {
+    arranger.gap(ws, sid, was);
+    // the keys go to the window in front before it, or the nearest one in view; the view stays (PRINCIPLES.md A5.4)
+    const next = front && ws === WS[cur] && sid === curSpace(ws) ? arranger.nextFocus(ws, sid, was) : null;
+    if (next) { bringFront(ws, next); keysTo(ws, next); }
+  }
+  w.max = null;
+  if (isTerm(w)) {
+    ws.closed.push(w);
+  } else if (w.type === 'page' && !(r && r.page)) {
+    dropPageNote(ws, w);
+  }
+  renderSidebar();
+  save();
+}
+const dropPageNote = (ws, w) => {
+  const n = noteById(ws, w.noteId);
+  if (n && (!n.url || window.FlowNotes.unused(ws, w))) ws.notes.splice(ws.notes.indexOf(n), 1);
+};
+/* A page window leaves at once when it closes. If its site guards unsaved typing (Docs, Gmail), it stays in the
+   document, hidden, for 10 s so the site can finish saving (a webview dies when it leaves the document), and ⇧⌘T in
+   that time brings it back as it was (owner, Nov 1 20:47; lead, Nov 2). */
+const HELD = [];
+function holdWin(ws, w, r) {
+  const h = { ws, w, r, at: ws.windows.indexOf(w), timer: 0 };
+  WIN.delete(w.id);
+  if (h.at >= 0) ws.windows.splice(h.at, 1);
+  r.el.classList.replace('win', 'held');
+  HELD.push(h);
+  layout(ws);
+  r.page.guarded().then((yes) => {
+    if (!HELD.includes(h)) return;
+    if (yes) h.timer = setTimeout(() => dropHeld(h), 10000);
+    else dropHeld(h);
+  }, (err) => {
+    console.error(`could not ask ${w.id}'s page about unsaved typing`, err);
+    dropHeld(h);
+  });
+}
+function dropWorkspaceHeld(ws) {
+  const gone = new Set(subtree(ws));
+  for (const h of HELD.filter((x) => gone.has(x.ws))) dropHeld(h);
+}
+function dropHeld(h) {
+  const i = HELD.indexOf(h);
+  if (i < 0) return;
+  HELD.splice(i, 1);
+  clearTimeout(h.timer);
+  window.FlowNotes.detach(h.w.id);
+  disposeBody(h.r);
+  h.r.el.remove();
+  dropPageNote(h.ws, h.w);
+  renderSidebar();
+  save();
+}
+function reopenHeld() {
+  const h = HELD.pop();
+  if (!h) return false;
+  clearTimeout(h.timer);
+  h.r.el.classList.replace('held', 'win');
+  WIN.set(h.w.id, h.r);
+  h.ws.windows.splice(Math.max(0, Math.min(h.at, h.ws.windows.length)), 0, h.w);
+  layout(h.ws);
+  focusWin(h.ws, h.w);
+  renderSidebar();
+  save();
+  return true;
+}
+function reopen(ws, wid) {
+  board(() => reopenNow(ws, wid));
+}
+function reopenNow(ws, wid) {
+  const i = ws.closed.findIndex((w) => w.id === wid);
+  if (i < 0) return;
+  const w = ws.closed.splice(i, 1)[0];
+  // back where it was, at its own size; a record with no place of its own takes a free spot (lead, browse r6), and so
+  // does one whose place is taken while nothing may make way
+  const placed = [w.x, w.y, w.w, w.h].every((n) => Number.isFinite(n));
+  // back where it was, or the free place nearest it if something is there now; nothing makes way (PRINCIPLES.md A4.6)
+  Object.assign(w, placed ? arranger.spawnBack(ws, null, w) : arranger.spawnCenter(ws, null, w.type, { w: w.w || 36, h: w.h || 44 }));
+  addWindow(ws, w, null);
+  focusWin(ws, w);
+  renderSidebar();
+}
+/* The sidebar's × on an agent, shell or team, open or closed: its window goes and its session ends; a team's own
+   teammates end with it. An attached VM session Flow did not start only loses Flow's connection (pty.kill). */
+async function endAgent(ws, wid) {
+  if (closingNow()) return;
+  const w = findWin(ws, wid) || ws.closed.find((x) => x.id === wid);
+  if (!w) return;
+  const all = [w, ...(w.type === 'team' ? [...ws.windows, ...ws.closed].filter((m) => m.mate && m.mate.lead === w.id) : [])];
+  const title = termTitle(w);
+  // the click shows its result at once and the sessions end behind it; one that can't end comes back, closed
+  const ended = all.map((x) => {
+    const kept = window.FlowNotes.keep(ws, x), open = ws.windows.includes(x);
+    if (open) removeWindow(ws, x);
+    else ws.closed.splice(ws.closed.indexOf(x), 1);
+    return { w: x, kept, open };
+  });
+  renderSidebar();
+  save();
+  if ((w.cmd === 'claude' && w.sessionId) || w.cmd === 'shell') toast(`ended ${title}`, UNDO_END_MS, { label: 'undo', run: () => unend(ws, ended) });
+  for (const e of ended) if (e.w.hibernated) forgetLater(e.w);
+  const failed = [];
+  await Promise.all(ended.map(async (e) => {
+    const k = flow.term.kill(e.w.id, remoteOpts(e.w));
+    ending.set(e.w.id, k);
+    try {
+      await k;
+    } catch (err) {
+      console.error(`could not end ${e.w.id}`, err);
+      failed.push(err);
+      if (WS.includes(ws) && !ws.closed.includes(e.w) && !findWin(ws, e.w.id)) {
+        if (e.kept) window.FlowNotes.take(e.w.sessionId);
+        ws.closed.push(e.w);
+      }
+    } finally {
+      if (ending.get(e.w.id) === k) ending.delete(e.w.id);
+    }
+  }));
+  if (failed.length) {
+    renderSidebar();
+    save();
+    toast(`could not end ${title}: ${(failed[0] && failed[0].message) || 'no reason given'}`, 5000);
+  }
+}
+/* Undo after ending an agent, a shell or a team: what was open opens again where it was, resuming its conversation
+   (or a shell in its folder) once its end has settled; what was closed comes back closed. */
+function unend(ws, ended) {
+  if (!WS.includes(ws)) return;
+  const ids = openSessionIds();
+  for (const { w, kept, open } of ended) {
+    if ((w.sessionId && ids.has(w.sessionId)) || findWin(ws, w.id) || ws.closed.includes(w)) continue;
+    if (kept) window.FlowNotes.take(w.sessionId);
+    ws.closed.push(w);
+    // the toast's own undo, not a step of the board's
+    if (open) reopenNow(ws, w.id);
+  }
+  renderSidebar();
+  save();
+}
+
+/* ---------- hibernating (batch 29) ---------- */
+/* Owner, Nov 23: agents in a workspace not in use stop using memory and come back exactly as they were. A local Claude
+   window of a workspace not on screen for ui.hibernateMin minutes (View > Hibernate Away Workspaces; 5 when unset, 0
+   never) hibernates: main ends its Claude and everything it started and keeps what brings it back (pty.js); the window
+   stays where and as it was, with w.hibernated = { at } and its terminal asleep until a double-click or its menu wakes
+   it. Busy ones are refused by main and tried again at the next check, saying nothing. The main window runs the check; a
+   workspace with any of its spaces in a pop-out is on screen. */
+const HIBERNATE_CHECK_MS = 30000;
+const UNDO_END_MS = 8000;   // endAgent's toast: its undo brings an ended window back
+const sleepable = (w) => w.type === 'term' && w.cmd === 'claude' && !w.host && !w.attach && !w.mate;
+const sleepers = (ws) => [...ws.windows, ...ws.closed, ...agentOf(ws)].filter((w) => sleepable(w) && !w.hibernated && !w.awake);
+let hibernateTest = null;   // __flow.hibernateAfter(ms): a test's delay, with a check every second
+let hibernateTimer = 0, hibernateRunning = false;
+const leftAt = new Map();   // workspace id -> when it was last on screen
+let popped = new Set();     // ids of workspaces open in a pop-out (each with every workspace inside it)
+const sleeping = new Map(), wakings = new Map();   // window id -> its hibernate or wake on the way
+function locateAny(id) {
+  for (const ws of WS) {
+    const w = findWin(ws, id) || ws.closed.find((x) => x.id === id) || agentOf(ws).find((x) => x.id === id);
+    if (w) return { ws, w };
+  }
+  return null;
+}
+const onScreen = (ws) => WS[cur] === ws || pathOf(ws).some((n) => popped.has(n.id));
+function markScreen() {
+  if (SOLO) return;
+  const now = Date.now();
+  for (const ws of WS) {
+    if (onScreen(ws)) leftAt.delete(ws.id);
+    else if (!leftAt.has(ws.id)) leftAt.set(ws.id, now);
+  }
+}
+function hibernateDelay() {
+  if (hibernateTest != null) return hibernateTest;
+  const m = Number.isFinite(ui.hibernateMin) && ui.hibernateMin >= 0 ? ui.hibernateMin : 5;
+  return m ? m * 60000 : null;
+}
+/* { ok, reason? }: main's answer, or why it was not asked. One on the way per window. byHand: the owner asked (pty). */
+function hibernateWin(ws, w, byHand) {
+  if (sleeping.has(w.id)) return sleeping.get(w.id);
+  const why = !sleepable(w) ? 'not a claude window on this mac' : w.hibernated ? 'hibernated already' : w.awake ? 'kept awake'
+    : closingNow() ? 'a workspace is closing' : '';
+  if (why) return Promise.resolve({ ok: false, reason: why });
+  const p = flow.term.hibernate(w.id, { byHand: !!byHand }).then((r) => {
+    if (!r || !r.ok) return { ok: false, reason: (r && r.reason) || 'no answer' };
+    w.hibernated = { at: r.at };
+    // the conversation its Claude held, which /resume or /clear can have changed
+    if (r.sessionId && r.sessionId !== w.sessionId) w.sessionId = r.sessionId;
+    if (!locateAny(w.id)) forgetLater(w);
+    renderSidebar();
+    save();
+    return { ok: true };
+  }, (err) => {
+    console.error(`could not hibernate ${termTitle(w)}`, err);
+    return { ok: false, reason: String((err && err.message) || err) };
+  });
+  sleeping.set(w.id, p);
+  p.then(() => sleeping.delete(w.id));
+  return p;
+}
+/* Main's wake of one window, { ok, error? }; woken, it keeps no mark. */
+function wakeCall(ws, w) {
+  if (wakings.has(w.id)) return wakings.get(w.id);
+  if (closingNow()) return Promise.resolve({ ok: false, error: 'a workspace is closing' });
+  const t = WIN.get(w.id) && WIN.get(w.id).term;
+  const p = flow.term.wake(w.id, { sessionId: w.sessionId, cwd: expand(w.cwd || ws.folder), forkFrom: w.forkFrom, cols: t ? t.cols : 0, rows: t ? t.rows : 0,
+    space: termRequest(ws, w).space }).then((r) => {
+    // retry: its conversation is live elsewhere and its launcher cannot open it beside that; the window waits, framed
+    if (!r || !r.ok) return { ok: false, error: (r && r.error) || 'no answer', ...(r && r.retry ? { retry: true } : {}) };
+    if (w.hibernated) {
+      delete w.hibernated;
+      renderSidebar();
+      save();
+    }
+    return { ok: true };
+  }, (err) => {
+    console.error(`could not wake ${termTitle(w)}`, err);
+    return { ok: false, error: String((err && err.message) || err) };
+  });
+  wakings.set(w.id, p);
+  p.then(() => wakings.delete(w.id));
+  return p;
+}
+/* ---------- live elsewhere (owner, Dec 17): a window whose conversation another claude holds opens and wakes as any
+   other, framed, with where the conversation is live and a branch that continues it here ---------- */
+const elsewhere = new Map();   // window id -> its holder, { kind: 'flow', id } or { kind: 'outside' } (main's term:held)
+const branching = new Set();   // window ids whose branch is on its way
+/* What the frame says (owner, Dec 17 21:20): a Flow window by its workspace (by the workspaces it is inside first, for
+   one inside another) and its title; a claude outside Flow by the app it runs in and its folder when that is not this
+   window's, or by its pid when its app cannot be told; one on a VM window's host by the host and its tmux session.
+   { text, to }: to, a click goes there. */
+function holderLabel(h) {
+  if (h.kind === 'flow') {
+    const L = h.id ? locateAny(h.id) : null;
+    if (!L) return { text: 'live in another Flow window', to: false };
+    return { text: `live in ${[...pathOf(L.ws).map((n) => n.name), `"${termTitle(L.w)}"`].join(' › ')}`, to: true };
+  }
+  if (h.kind === 'host') return { text: `live on ${h.host}${h.session ? ` in tmux ${h.session}` : ''}`, to: false };
+  if (h.app) return { text: `live in ${h.app}${h.folder ? ` at ${tilde(h.folder)}` : ''}`, to: !!h.front };
+  return { text: `live in a Claude outside Flow${h.pid ? ` (pid ${h.pid})` : ''}`, to: false };
+}
+/* The frame: the window's border, and under its title bar a strip saying where the conversation is live (a click goes
+   there when that is a Flow window) with branch. Plain claude windows only: teams and teammates have their own links. */
+function renderElsewhere(ws, w) {
+  const r = WIN.get(w.id);
+  if (!r) return;
+  const h = isTerm(w) && w.type !== 'team' && !w.mate ? elsewhere.get(w.id) : null;
+  r.el.classList.toggle('elsewhere', !!h);
+  if (!h) {
+    if (r.lebar) { r.lebar.remove(); r.lebar = null; r.lebarHTML = ''; }
+    return;
+  }
+  if (!r.lebar) {
+    r.lebar = document.createElement('div');
+    r.lebar.className = 'lebar';
+    r.tb.after(r.lebar);
+  }
+  const label = holderLabel(h);
+  const html = `<span class="lew${label.to ? ' to' : ''}" data-le="jump">${esc(label.text)}</span>` +
+    `<button data-le="branch"${branching.has(w.id) ? ' disabled' : ''}>branch</button>`;
+  if (r.lebarHTML !== html) { r.lebar.innerHTML = html; r.lebarHTML = html; }
+}
+/* main's term:held for one window: its frame, and the conversation its claude holds now, which a branch changes (the
+   main window keeps it, as keepLiveSessions does for local windows; this also covers a VM window's) */
+function onHeld(id, holder, info) {
+  if (holder) elsewhere.set(id, holder);
+  else elsewhere.delete(id);
+  const L = locateAny(id);
+  if (L) {
+    const w = L.w, sid = info && typeof info.sessionId === 'string' ? info.sessionId.toLowerCase() : '';
+    if (!SOLO && sid && sid !== w.sessionId && isTerm(w) && w.type !== 'team' && !w.mate && !w.attach && !w.hibernated) {
+      w.sessionId = sid;
+      w.cmd = 'claude';
+      w.resume = true;
+      save();
+      renderSidebar();
+    }
+    renderElsewhere(L.ws, w);
+  }
+  // a frame naming this window says its title
+  for (const [wid, h] of elsewhere) if (h.kind === 'flow' && h.id === id && wid !== id) { const M = locateAny(wid); if (M) renderElsewhere(M.ws, M.w); }
+}
+function jumpToHolder(w) {
+  const h = elsewhere.get(w.id);
+  if (h && h.kind === 'outside' && h.front) {
+    flow.term.front(w.id).then((r) => { if (!r || !r.ok) toast(`could not bring ${h.app} forward: ${(r && r.reason) || 'no answer'}`, 6000); },
+      (err) => toast(`could not bring ${h.app} forward: ${(err && err.message) || err}`, 6000));
+    return;
+  }
+  const L = h && h.kind === 'flow' && h.id ? locateAny(h.id) : null;
+  if (!L) return;
+  const wi = WS.indexOf(L.ws);
+  if (!SOLO && wi !== cur) go(wi);
+  if (L.ws.closed.includes(L.w)) reopen(L.ws, L.w.id);
+  else focusWin(L.ws, L.w);
+}
+/* Branch: main types /branch into the window's claude, or, when its launcher cannot open the conversation beside its
+   holder (so nothing runs here), the window starts its claude as a fork of it. Nothing else ends. */
+function branchHere(ws, w) {
+  if (branching.has(w.id)) return;
+  branching.add(w.id);
+  renderElsewhere(ws, w);
+  flow.term.branch(w.id).then((r) => {
+    const L = locateAny(w.id);
+    if (!r || !r.ok) { toast(`did not branch ${termTitle(w)}: ${(r && r.reason) || 'no answer'}`, 8000); return; }
+    if (!L) return;
+    if (r.fork) return forkHere(L.ws, L.w);
+    if (r.sessionId && r.sessionId !== L.w.sessionId) { L.w.sessionId = r.sessionId; L.w.resume = true; save(); renderSidebar(); }
+  }, (err) => toast(`did not branch ${termTitle(w)}: ${(err && err.message) || err}`, 8000)).finally(() => {
+    branching.delete(w.id);
+    const L = locateAny(w.id);
+    if (L) renderElsewhere(L.ws, L.w);
+  });
+}
+/* The window's claude starts as a fork of the conversation it showed (a new conversation of its own, forkFrom), from
+   a fresh body; a hibernated one gives up its record first, so the fork is not woken as the old conversation. */
+async function forkHere(ws, w) {
+  if (!w.sessionId) return;
+  w.forkFrom = w.sessionId;
+  w.sessionId = uuid();
+  w.resume = true;
+  elsewhere.delete(w.id);
+  if (w.hibernated) {
+    delete w.hibernated;
+    await flow.term.forget(w.id).catch((err) => console.error(`could not drop the hibernation record of ${termTitle(w)}`, err));
+  }
+  save();
+  const r = WIN.get(w.id);
+  if (r && r.term) {
+    disposeBody(r);
+    ensureBody(ws, w);
+    syncVisible();
+  }
+  renderElsewhere(ws, w);
+  renderSidebar();
+}
+/* A terminal mounted here shows the wake (asleep, waking, then attached when it shows): { ok, error? }. */
+function wakeWin(ws, w) {
+  const t = WIN.get(w.id) && WIN.get(w.id).term;
+  if (t && (t.state === 'asleep' || t.state === 'waking')) return t.wake();
+  return w.hibernated ? wakeCall(ws, w) : Promise.resolve({ ok: true });
+}
+async function hibernateWorkspace(ws, byHand) {
+  const out = [];
+  for (const w of sleepers(ws)) out.push({ id: w.id, ...(await hibernateWin(ws, w, byHand)) });
+  return out;
+}
+/* What the owner asked for from a menu says so when it did not happen, and why. */
+function hibernateByHand(ws, w) {
+  return hibernateWin(ws, w, true).then((r) => {
+    if (!r.ok) toast(`did not hibernate ${termTitle(w)}: ${r.reason}`, 8000);
+    return r;
+  });
+}
+async function hibernateWorkspaceByHand(ws) {
+  const out = await hibernateWorkspace(ws, true), byId = new Map([...ws.windows, ...ws.closed].map((w) => [w.id, w]));
+  const not = out.filter((r) => !r.ok);
+  if (not.length) toast(`hibernated ${out.length - not.length} of ${out.length}; not: ${not.map((r) => `${byId.has(r.id) ? termTitle(byId.get(r.id)) : r.id} (${r.reason})`).join(', ')}`, 10000);
+  return out;
+}
+/* main wakes them one at a time, each once the one before it shows its input box */
+function wakeWorkspace(ws) {
+  return Promise.all([...ws.windows, ...ws.closed].filter((w) => w.hibernated).map((w) => wakeWin(ws, w).then((r) => ({ id: w.id, ...r }))));
+}
+function keepAwake(w, on) {
+  if (on) w.awake = true;
+  else delete w.awake;
+  renderSidebar();
+  // main looks at it before every hibernate, so it hears of it now
+  sendSave();
+}
+/* An ended hibernated window's record goes once its end can no longer be undone and the window did not come back. */
+function forgetLater(w) {
+  setTimeout(() => {
+    if (locateAny(w.id) || window.FlowTrash.holding(w.id)) return;
+    flow.term.forget(w.id).catch((err) => console.error(`could not drop the hibernation record of ${w.id}`, err));
+  }, UNDO_END_MS + 1000);
+}
+function scheduleHibernate() {
+  clearTimeout(hibernateTimer);
+  hibernateTimer = setTimeout(hibernateAway, hibernateTest != null ? 1000 : HIBERNATE_CHECK_MS);
+}
+/* One window at a time, each looked at again just before: the owner may have come back meanwhile. */
+async function hibernateAway() {
+  if (hibernateRunning) return;
+  hibernateRunning = true;
+  try {
+    markScreen();
+    for (const ws of WS.slice()) {
+      const ms = hibernateDelay(), left = leftAt.get(ws.id);
+      if (ms != null && !closingNow() && !onScreen(ws) && left != null && Date.now() - left >= ms) restVmWindows(ws);
+      for (const w of sleepers(ws)) {
+        const ms = hibernateDelay(), left = leftAt.get(ws.id);
+        if (ms == null || closingNow() || !WS.includes(ws) || onScreen(ws) || left == null || Date.now() - left < ms) break;
+        const L = locateAny(w.id);
+        if (L && L.ws === ws && sleepers(ws).includes(w)) await hibernateWin(ws, w);
+      }
+    }
+    // the Claudes of deleted workspaces that were busy at their delete (src/trash.js)
+    if (!closingNow()) await window.FlowTrash.sleepPass();
+  } catch (err) {
+    console.error('could not hibernate the agents of the workspaces not on screen', err);
+  } finally {
+    hibernateRunning = false;
+    scheduleHibernate();
+  }
+}
+/* The VM windows of a workspace away for the delay give up their ssh client too (owner, Nov 28): their Claude runs on in
+   the VM's tmux, the window keeps its last screen, and it connects again when it shows (a new channel on the shared ssh
+   connection). A local window gives its client up 1 s after it is hidden (term.js park). */
+function restVmWindows(ws) {
+  for (const w of ws.windows) {
+    const t = w.host && WIN.get(w.id) && WIN.get(w.id).term;
+    if (t && t.state === 'open') t.rest();
+  }
+}
+function hibernateAfter(ms) {
+  hibernateTest = ms == null ? null : Math.max(0, Number(ms) || 0);
+  if (!hibernateRunning) scheduleHibernate();
+}
+function park(ws, w) {
+  board(() => parkNow(ws, w));
+}
+function parkNow(ws, w) {
+  w.max = null;
+  w.x = contentEnd(ws, w) + 1.5;
+  w.y = clamp(w.y, FlowNav.TOP, 60);
+  apply(w, w);
+  sizeCanvas(ws);
+  renderSidebar();
+  save();
+}
+function toggleMax(ws, w) {
+  board(() => toggleMaxNow(ws, w));
+}
+function toggleMaxNow(ws, w) {
+  if (w.max) {
+    Object.assign(w, w.max);
+    w.max = null;
+  } else {
+    w.max = { x: w.x, y: w.y, w: w.w, h: w.h };
+    Object.assign(w, nav.fillRect(ws));
+  }
+  apply(w, w);
+  bringFront(ws, w);
+  sizeCanvas(ws);
+  fitSoon();
+  save();
+}
+function resizeTo(ws, w, wPct, hPct, xPct = w.x, yPct = w.y) {
+  w.max = null;
+  w.w = Math.max(16, wPct);
+  w.h = Math.max(16, hPct);
+  w.x = xPct;
+  w.y = yPct;
+  apply(w, w);
+}
+function moveWindow(from, w, to) {
+  board(() => moveWindowNow(from, w, to));
+}
+function moveWindowNow(from, w, to) {
+  const r = WIN.get(w.id), left = w.zone || null, was = { x: w.x, y: w.y, w: w.w, h: w.h };
+  const i = from.windows.indexOf(w);
+  if (i >= 0) from.windows.splice(i, 1);
+  w.max = null;
+  if (w.noteId) {
+    const n = noteById(from, w.noteId);
+    if (n) {
+      from.notes.splice(from.notes.indexOf(n), 1);
+      n.parent = null;
+      to.notes.unshift(n);
+    }
+  }
+  if (r) r.cur = null;
+  Object.assign(w, arranger.slot(to, null, w.type, w) || arranger.spawnInto(to, null, w));
+  to.windows.push(w);
+  const canvas = canvasOf(to);
+  if (r && canvas) {
+    canvas.appendChild(r.el);
+    if (r.page) { r.page.dispose(); r.page = null; r.vis = null; ensureBody(to, w); }
+  } else if (r) {
+    disposeBody(r);
+    r.el.remove();
+    WIN.delete(w.id);
+  }
+  layout(from);
+  layout(to);
+  if (arranger) arranger.gap(from, left, was);
+  syncVisible();
+  renderSidebar();
+  save();
+}
+const openNote = (ws, nid) => window.FlowNotes.open(ws, nid);
+/* A page opened from a link, a popup or a terminal goes right next to the window it came from when there is room. */
+function openPageWin(ws, url, near, last, extra, pt) {
+  return board(() => openPageWinNow(ws, url, near, last, extra, pt));
+}
+function openPageWinNow(ws, url, near, last, extra, pt) {
+  const n = { id: newId('n'), kind: 'page', title: url ? prettyTitle(url) : 'new page', url: url || '', body: '' };
+  ws.notes.unshift(n);
+  const { w: W, h: H } = arranger.defaultSize('page');
+  let pos = null;
+  /* a tab or a file dropped in the view: where it was dropped, as for a dock button. A file drag captures its world
+     point at drop, after every edge-pan frame; opening it is async, so converting its screen point later would drift. */
+  const vr = pt && !pt.world && viewport.getBoundingClientRect();
+  const hand = pt && pt.world ? pt.hand : vr && pt.x >= vr.left && pt.x <= vr.right && pt.y >= vr.top && pt.y <= vr.bottom ? nav.toSpace(ws, pt.x, pt.y) : null;
+  const sid = curSpace(ws);
+  if (hand) pos = arranger.spawnAt(ws, sid, 'page', { x: hand.x - W / 2, y: hand.y - (14 / nav.zoom(ws) / VH) * 100 }, { w: W, h: H }, 'tl');
+  /* from a terminal's or a note's link: beside it at its size (a page's floor at least), the next one beside the page
+     the link before it opened; a live style's slot instead when the space has one */
+  if (!pos && near) pos = arranger.slot(ws, near.zone || null, 'page', { w: W, h: geo(near).h }, last || near) || arranger.spawnBeside(ws, near.zone || null, last || near, 'page');
+  const w = addWindow(ws, { id: newId('w'), type: 'page', noteId: n.id, ...(pos || arranger.slot(ws, sid, 'page', { w: W, h: H }, frontWin() && frontWin().w) || arranger.spawnCenter(ws, sid, 'page', { w: W, h: H })), ...(hand ? { placed: Date.now() } : {}), ...extra });
+  focusWin(ws, w);
+  renderSidebar();
+  return w;
+}
+
+/* ---------- old sessions: every Claude Code session on this Mac ---------- */
+let SESS = null, sessLoading = null, sessAll = false, dragSession = null;
+function loadSessions() {
+  if (sessLoading) return sessLoading;
+  sessLoading = flow.sessions.list().then((list) => {
+    SESS = Array.isArray(list) ? list : [];
+    sessLoading = null;
+    if (q.value.trim()) renderSidebar();
+  }, (err) => {
+    sessLoading = null;
+    console.error('could not read the old sessions', err);
+    toast('could not read the old sessions', 4000);
+  });
+  return sessLoading;
+}
+function openSessionIds() {
+  const ids = new Set();
+  WS.forEach((ws) => [...ws.windows, ...ws.closed, ...agentOf(ws)].forEach((w) => { if (w.sessionId) ids.add(w.sessionId); }));
+  return ids;
+}
+function ago(t) {
+  const ms = typeof t === 'number' ? t : Date.parse(t);
+  if (!ms) return '';
+  const s = (Date.now() - ms) / 1000;
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))}m`;
+  if (s < 86400) return `${Math.round(s / 3600)}h`;
+  if (s < 7 * 86400) return `${Math.round(s / 86400)}d`;
+  const d = new Date(ms);
+  const m = d.toLocaleString('en-US', { month: 'short' });
+  return d.getFullYear() === new Date().getFullYear() ? `${m} ${d.getDate()}` : `${m} ${d.getDate()} ${d.getFullYear()}`;
+}
+/* at: where a session dragged from the sidebar is let go (the drop handler): the window's corner, and at.hand, the
+   point held. Its corner goes exactly there, as a dock drop's does (arranger.spawnAt). */
+function openSession(sid, at) {
+  const s = SESS && SESS.find((x) => x.id === sid);
+  if (!s) return null;
+  if (s.resumable === false) { toast(`${s.title || 'that session'} cannot be resumed: its transcript is gone`, 5000); return null; }
+  const ws = WS[cur];
+  const note = window.FlowNotes.take(s.id);
+  const w = addWindow(ws, { id: newId('w'), type: 'term', title: '', label: s.title || '', where: 'this Mac', note, noted: !!note, cmd: 'claude', cwd: tilde(s.cwd) || ws.folder, sessionId: s.id, resume: true, ...(at ? { ...arranger.spawnAt(ws, curSpace(ws), 'term', at, arranger.defaultSize('term'), 'tl'), placed: Date.now() } : openSpot(ws, 'term')) });
+  q.value = '';
+  sessAll = false;
+  renderSidebar();
+  return w;
+}
+
+/* ---------- pointer and clicks on windows ---------- */
+/* A window carried by its title bar goes into a pill, a space's row, a sidebar section or a team only once the pointer
+   has rested on it this long and it has lit up. Carried across one, or let go the moment it gets there (a window put
+   near the top or left edge of the board passes over the pills and the sidebar), it stays where it is let go. */
+const DROP_ARM_MS = 200;
+function onPointerDown(e, ws, w) {
+  if (dragging) return;
+  bringFront(ws, w);
+  if (e.button !== 0) return;
+  if (e.target.closest('.rz')) { startResize(e, ws, w); return; }
+  if (e.target.closest('[data-l]')) return;
+  const r = WIN.get(w.id);
+  const tb = e.target.closest('.tb');
+  if (!r || tb !== r.tb || e.target.closest('button') || !e.isTrusted) return;
+  e.preventDefault();
+  const boardBefore = boardSnap();
+  const initialSpace = curSpace(ws), viewKeys = ['pan', 'panY', 'zoom'];
+  const snapView = (o, keys = viewKeys) => Object.fromEntries(viewKeys.map((key, i) => [key, { has: Object.hasOwn(o, keys[i]), value: o[keys[i]] }]));
+  const putView = (o, at, keys = viewKeys) => viewKeys.forEach((key, i) => { if (at[key].has) o[keys[i]] = at[key].value; else delete o[keys[i]]; });
+  const initialLiveView = snapView(ws);
+  const initialMainView = snapView(ws, ['mainPan', 'mainPanY', 'mainZoom']);
+  const initialZoneViews = new Map((ws.zones || []).map((zn) => [zn.id, snapView(zn)]));
+  const initialViewOf = (sid) => sid === initialSpace ? initialLiveView : sid ? initialZoneViews.get(sid) : initialMainView;
+  const restoreViews = () => {
+    const currentSpace = curSpace(ws), currentView = initialViewOf(currentSpace);
+    if (currentView) putView(ws, currentView);
+    putView(ws, initialMainView, ['mainPan', 'mainPanY', 'mainZoom']);
+    (ws.zones || []).forEach((zn) => { const at = initialZoneViews.get(zn.id); if (at) putView(zn, at); });
+    if (currentSpace !== initialSpace) {
+      if (initialSpace) { const zn = zoneById(ws, initialSpace); if (zn) putView(zn, initialLiveView); }
+      else putView(ws, initialLiveView, ['mainPan', 'mainPanY', 'mainZoom']);
+    }
+  };
+  const initialGeometry = ws.windows.map((win) => ({ win, x: win.x, y: win.y, w: win.w, h: win.h, hasMax: Object.hasOwn(win, 'max'), max: win.max ? { ...win.max } : win.max }));
+  keysTo(ws, w, r);
+  let sx = e.clientX, sy = e.clientY, ox = w.x, oy = w.y, zf = nav.zoom(ws);
+  let teamTarget = null, nodeTarget = null, moved = false, panned = 0, pannedY = 0, lx = sx, ly = sy, finished = false;
+  let spot = null, armed = false, armTimer = 0;
+  const place = () => {
+    w.x = ox + (((lx - sx) / zf + panned) / VW) * 100;
+    w.y = oy + (((ly - sy) / zf + pannedY) / VH) * 100;
+    apply(w, w);
+  };
+  setDragging(true);
+  busy.add(w.id);
+  r.el.classList.add('drag');
+  /* What could take the window under the pointer: a team window, a pill, a space's row or a sidebar section. */
+  const spotAt = (x, y) => {
+    const t = w.type === 'term' && window.FlowTeams ? window.FlowTeams.teamAt(ws, x, y, w) : null;
+    if (t) return elOf(t);
+    const under = document.elementFromPoint(x, y);
+    return (under && under.closest('.sp[data-wsid], #sblist .wsr[data-wsid], #sblist [data-drop], #rplist .rpf[data-wsid], #rplist [data-drop]')) || null;
+  };
+  /* Lights the target under the pointer once it is armed; until then nothing is lit and nothing would take the window. */
+  const light = (x, y) => {
+    const at = document.elementFromPoint(x, y), under = armed ? at : null;
+    const t = armed && w.type === 'term' && window.FlowTeams ? window.FlowTeams.teamAt(ws, x, y, w) : null;
+    if (t !== teamTarget) { if (teamTarget && elOf(teamTarget)) elOf(teamTarget).classList.remove('dropon'); teamTarget = t; if (t) elOf(t).classList.add('dropon'); }
+    // onto a pill: to that workspace, where it is on screen or would open (its own pill: to the top of its tree); onto a
+    // workspace's row in the left sidebar or its chip in the right one: to that workspace
+    const tabEl = under && !SOLO ? under.closest('.sp[data-wsid]') : null, tabTop = pillWs(tabEl);
+    const row = under && !SOLO ? under.closest('#sblist .wsr[data-wsid], #rplist .rpf[data-wsid]') : null, rowWs = row ? WS[idx(row.dataset.wsid)] || null : null;
+    const to = tabTop ? (tabTop === topOf(ws) ? tabTop : landing(tabTop)) : rowWs;
+    const nt = to && to !== ws ? { el: tabEl || row, ws: to } : null;
+    if ((nt && nt.el) !== (nodeTarget && nodeTarget.el)) { if (nodeTarget) nodeTarget.el.classList.remove('dropon'); nodeTarget = nt; if (nt) nt.el.classList.add('dropon'); }
+    if (window.FlowSidebar) window.FlowSidebar.windowDrag(ws, w, at, armed);
+  };
+  const aim = (x, y) => {
+    const s = spotAt(x, y);
+    if (s !== spot) {
+      spot = s;
+      armed = false;
+      clearTimeout(armTimer);
+      if (s) armTimer = setTimeout(() => { if (finished || spot !== s || spotAt(lx, ly) !== s) return; armed = true; light(lx, ly); }, DROP_ARM_MS);
+    }
+    light(x, y);
+  };
+  const move = (ev) => {
+    /* A press alone keeps a filled window's old size, so a double-click on its title can put it back. */
+    if (!moved && Math.abs(ev.clientX - sx) + Math.abs(ev.clientY - sy) < 3) return;
+    moved = true;
+    w.max = null;
+    /* A pinch while the window is held zoomed around the pointer: go on from there at the new zoom. */
+    if (nav.zoom(ws) !== zf) { sx = lx; sy = ly; ox = w.x; oy = w.y; panned = 0; pannedY = 0; zf = nav.zoom(ws); }
+    lx = ev.clientX;
+    ly = ev.clientY;
+    place();
+    feedEdgePan(ws, ev.clientX, ev.clientY, (d, dy) => { panned += d; pannedY += dy; place(); });
+    aim(ev.clientX, ev.clientY);
+  };
+  const clearTargets = () => {
+    if (nodeTarget) nodeTarget.el.classList.remove('dropon');
+    if (teamTarget && elOf(teamTarget)) elOf(teamTarget).classList.remove('dropon');
+    if (window.FlowSidebar && window.FlowSidebar.windowCancel) window.FlowSidebar.windowCancel();
+  };
+  const finish = (commit) => {
+    if (finished) return;
+    // a window dropped on a team joins its tmux panes, which the board cannot put back
+    if (commit && teamTarget) finishNow(commit);
+    else board(() => finishNow(commit), boardBefore);
+  };
+  const finishNow = (commit) => {
+    finished = true;
+    clearTimeout(armTimer);
+    stopEdgePan(ws);
+    r.el.classList.remove('drag');
+    setDragging(false);
+    busy.delete(w.id);
+    /* Ended before the window moved: nothing changes. Once it has moved, an end that is not a release (pointercancel, the
+       capture lost with the button down, Flow's window losing focus or hidden) keeps it where it is, as a release on no
+       target does; ⌘Z puts it back. */
+    if (!commit && !moved) {
+      clearTargets();
+      initialGeometry.forEach((at) => {
+        Object.assign(at.win, { x: at.x, y: at.y, w: at.w, h: at.h });
+        if (at.hasMax) at.win.max = at.max ? { ...at.max } : at.max;
+        else delete at.win.max;
+      });
+      restoreViews();
+      layout(ws);
+      restoreViews();
+      renderSidebar();
+      save();
+      return;
+    }
+    /* A target that lit up takes the window: another workspace or a team. A sidebar section files its page or note, and
+       the window stays where it was let go. */
+    const filed = commit && window.FlowSidebar && window.FlowSidebar.windowDrop(ws, w);
+    if (commit && !filed) {
+      if (nodeTarget) { const to = nodeTarget.ws; nodeTarget.el.classList.remove('dropon'); if (WS.includes(to)) { moveWindow(ws, w, to); return; } }
+      if (teamTarget) { const t = teamTarget; if (elOf(t)) elOf(t).classList.remove('dropon'); window.FlowTeams.dropOnTeam(ws, w, t); return; }
+    }
+    clearTargets();
+    if (moved) keepSpaceOrigin(ws);
+    sizeCanvas(ws);
+    renderSidebar();
+    save();
+  };
+  FlowNav.follow(e, tb, move, () => finish(true), () => finish(false));
+}
+function startResize(e, ws, w) {
+  if (!e.isTrusted) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const handle = e.target.closest('.rz');
+  const r = WIN.get(w.id), side = handle.dataset.rz || 'se';
+  let sx = e.clientX, sy = e.clientY, o = { x: w.x, y: w.y, w: w.w, h: w.h };
+  const o0 = { ...o }, boardBefore = boardSnap();
+  setDragging(true);
+  if (window.FlowTerm && window.FlowTerm.hold) window.FlowTerm.hold(true);
+  busy.add(w.id);
+  r.el.classList.add('drag');
+  let zf = nav.zoom(ws), lx = sx, ly = sy;
+  const move = (ev) => {
+    if (nav.zoom(ws) !== zf) { sx = lx; sy = ly; o = { x: w.x, y: w.y, w: w.w, h: w.h }; zf = nav.zoom(ws); }
+    lx = ev.clientX;
+    ly = ev.clientY;
+    const dx = ((ev.clientX - sx) / zf / VW) * 100, dy = ((ev.clientY - sy) / zf / VH) * 100;
+    // a left or top grip moves that edge only, and no further than a title-bar drag can take the window
+    const W = Math.max(16, side.includes('e') ? o.w + dx : side.includes('w') ? Math.min(o.w - dx, o.x + o.w) : o.w);
+    const H = Math.max(16, side.includes('s') ? o.h + dy : side.includes('n') ? Math.min(o.h - dy, o.y + o.h - 4.5) : o.h);
+    resizeTo(ws, w, W, H, side.includes('w') ? o.x + o.w - W : o.x, side.includes('n') ? o.y + o.h - H : o.y);
+  };
+  const up = () => board(upNow, boardBefore);
+  const upNow = () => {
+    setDragging(false);
+    if (window.FlowTerm && window.FlowTerm.hold) window.FlowTerm.hold(false);
+    busy.delete(w.id);
+    r.el.classList.remove('drag');
+    // let go: what the window now covers makes way (layout's clear); a press that resized nothing moves nothing
+    if (w.x !== o0.x || w.y !== o0.y || w.w !== o0.w || w.h !== o0.h) nav.clear(ws, w, false, o0);
+    sizeCanvas(ws);
+    fitSoon(60);
+    save();
+  };
+  FlowNav.follow(e, handle, move, up, up);
+}
+function onClick(e, ws, w) {
+  const r = WIN.get(w.id);
+  if (!r) return;
+  const le = e.target.closest('[data-le]');
+  if (le && r.lebar && r.lebar.contains(le)) {
+    if (le.dataset.le === 'jump') jumpToHolder(w);
+    else if (le.dataset.le === 'branch') branchHere(ws, w);
+    return;
+  }
+  const l = e.target.closest('[data-l]');
+  if (l && l.closest('.tb') === r.tb) {
+    if (l.dataset.l === 'close') closeAsked(ws, w);
+    else if (l.dataset.l === 'park') park(ws, w);
+    else toggleMax(ws, w);
+    return;
+  }
+  const act = e.target.closest('[data-act]');
+  if (!act || act.closest('.tb') !== r.tb) return;
+  if (act.dataset.act === 'note') window.FlowNotes.toggle(ws, w);
+  else if (act.dataset.act === 'pin' && arranger) arranger.togglePin(ws, w);
+}
+
+
+/* ---------- sidebar: src/sidebar.js draws it (FlowSidebar, mounted in init) ---------- */
+function renderSidebar() {
+  if (window.FlowSidebar) window.FlowSidebar.render();
+}
+/* The left sidebar's frame is src/shell.js's (FlowShell.left): force true unpins it (out of sight until the left edge),
+   false pins it. */
+function toggleSidebar(force) {
+  const L = window.FlowShell.left;
+  if (force === true) L.unpin();
+  else if (force === false) L.pin();
+  else L.toggle();
+}
+/* ⌘K: an unpinned sidebar comes out for the search and goes again once the search is done with. */
+function openSearch() {
+  window.FlowShell.left.reveal('search');
+  q.focus();
+  q.select();
+  loadSessions();
+  if (window.FlowAsk) window.FlowAsk.searchOpened();
+}
+/* A new note window holding text made elsewhere (Ask's ⌘⏎): titled, in the space on screen, with the caret in it. */
+function noteWith(title, body) {
+  return board(() => {
+    const ws = WS[cur];
+    if (!ws) return null;
+    const n = { id: newId('n'), kind: 'note', title, titleSet: true, body };
+    ws.notes.unshift(n);
+    const w = addWindow(ws, { id: newId('w'), type: 'note', noteId: n.id, ...openSpot(ws, 'note', null) });
+    focusWin(ws, w);
+    renderSidebar();
+    save();
+    return w;
+  });
+}
+async function pickFolder(ws = WS[cur]) {
+  const p = await flow.pickFolder(expand(ws.folder));
+  if (!p) return;
+  ws.folder = tilde(p);
+  renderSidebar();
+  save();
+}
+
+/* ---------- right-click on an agent: fork its conversation into a split beside it ---------- */
+const canFork = (w) => w.type === 'term' && w.cmd === 'claude' && !!w.sessionId && !w.attach;
+/* Whether a session on this Mac has a conversation to fork; says why not when it has none. */
+async function hasConversation(sid, title) {
+  let has;
+  try {
+    has = await flow.sessions.has(sid);
+  } catch (err) {
+    console.error(`could not read session ${sid} before forking`, err);
+    toast('could not read the session, so nothing was forked', 4000);
+    return false;
+  }
+  if (has) return true;
+  toast(`nothing to fork yet: ${title} has no conversation yet`, 4000);
+  return false;
+}
+async function forkWin(ws, w, split) {
+  if (!w.host && !(await hasConversation(w.sessionId, termTitle(w)))) return null;
+  const at = ws.windows.indexOf(w);
+  if (at < 0 || !canFork(w)) return null;
+  return board(() => forkNow(ws, w, at, split));
+}
+function forkNow(ws, w, at, split) {
+  const title = termTitle(w);
+  const f = { id: newId('w'), type: 'term', title: '', label: `fork of ${title}`, where: w.where || 'this Mac', note: '', cmd: 'claude', cwd: w.cwd, sessionId: uuid(), forkFrom: w.sessionId };
+  if (w.host) f.host = w.host;
+  // beside its parent (PRINCIPLES.md A4.2, a live style's slot instead); split in two only when asked
+  const halves = split ? splitHalves(w) : null;
+  if (halves) {
+    w.max = null;
+    Object.assign(w, halves[0]);
+    Object.assign(f, halves[1]);
+  } else {
+    Object.assign(f, arranger.slot(ws, w.zone || null, 'term', geo(w), w) || arranger.spawnBeside(ws, w.zone || null, w, 'term'));
+  }
+  addWindow(ws, f, at + 1);
+  fitSoon();
+  focusWin(ws, f);
+  const r = WIN.get(f.id);
+  if (r && r.term) r.term.focus();
+  renderSidebar();
+  return f;
+}
+/* The + beside the window in front (beside.js): one of the same kind on that side, the same size, or the two sharing
+   w's space half each (nav.beside makes the room); a page with its address to type in and its own empty note, an agent
+   fresh in the same folder (not a fork), a shell there too, a note. */
+function openBeside(ws, w, side, split) {
+  return board(() => openBesideNow(ws, w, side, split));
+}
+function openBesideNow(ws, w, side, split) {
+  const r = nav.beside(ws, w, side, split, false);
+  if (!r) return null;
+  if (r.own) { w.max = null; Object.assign(w, r.own); }
+  const at = ws.windows.indexOf(w) + (side === 'right' || side === 'below' ? 1 : 0);
+  const rect = r.at;
+  let nw;
+  if (w.type === 'page' || w.type === 'note') {
+    const n = w.type === 'page' ? { id: newId('n'), kind: 'page', title: 'new page', url: '', body: '' } : { id: newId('n'), kind: 'note', title: 'new note', body: '' };
+    ws.notes.unshift(n);
+    nw = addWindow(ws, { id: newId('w'), type: w.type, noteId: n.id, ...rect }, at);
+  } else {
+    const shell = w.cmd === 'shell';
+    nw = addWindow(ws, { id: newId('w'), type: 'term', title: '', where: w.where || 'this Mac', ...(w.host ? { host: w.host } : {}), note: '', cmd: shell ? 'shell' : 'claude', ...(shell ? {} : { sessionId: uuid() }), cwd: w.cwd || ws.folder, ...rect }, at);
+  }
+  fitSoon();
