@@ -3818,4 +3818,3 @@ init().catch((err) => {
   toast(`flow failed to start: ${(err && err.message) || err}`, 10000);
 });
 })();
-
