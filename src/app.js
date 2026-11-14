@@ -2546,3 +2546,1276 @@ function openBesideNow(ws, w, side, split) {
     nw = addWindow(ws, { id: newId('w'), type: 'term', title: '', where: w.where || 'this Mac', ...(w.host ? { host: w.host } : {}), note: '', cmd: shell ? 'shell' : 'claude', ...(shell ? {} : { sessionId: uuid() }), cwd: w.cwd || ws.folder, ...rect }, at);
   }
   fitSoon();
+  focusWin(ws, nw);
+  const nr = WIN.get(nw.id);
+  if (nw.type === 'page') { if (nr && nr.page) nr.page.focusAddress(); }
+  else if (nw.type === 'note') { const f = nr && nr.el.querySelector('.ntitle'); if (f) f.focus({ preventScroll: true }); }
+  else if (nr && nr.term) nr.term.focus();
+  renderSidebar();
+  save();
+  return nw;
+}
+/* A conversation with no open window (an old session, a closed agent) forks into the current workspace's first free spot. */
+async function forkSession(src) {
+  const ws = WS[cur];
+  if (!ws || (!src.host && !(await hasConversation(src.sessionId, src.title)))) return null;
+  const f = { id: newId('w'), type: 'term', title: '', label: `fork of ${src.title}`, where: src.where || 'this Mac', note: '', cmd: 'claude', cwd: src.cwd || ws.folder, sessionId: uuid(), forkFrom: src.sessionId, ...(arranger.slot(ws, curSpace(ws), 'term', arranger.defaultSize('term')) || arranger.spawnCenter(ws, curSpace(ws), 'term', arranger.defaultSize('term'))) };
+  if (src.host) f.host = src.host;
+  addWindow(ws, f);
+  focusWin(ws, f);
+  const r = WIN.get(f.id);
+  if (r && r.term) r.term.focus();
+  q.value = '';
+  sessAll = false;
+  renderSidebar();
+  return f;
+}
+/* Wide windows split side by side, tall ones top and bottom, as long as each half stays usable for Claude Code
+   (300px wide, 160px tall); otherwise null. */
+function splitRect(w) {
+  const gx = 1.1, gy = 1.8;
+  const sideHalf = (w.w - gx) / 2, stackHalf = (w.h - gy) / 2;
+  const side = (sideHalf / 100) * VW >= 300 && [{ x: w.x, y: w.y, w: sideHalf, h: w.h }, { x: w.x + sideHalf + gx, y: w.y, w: sideHalf, h: w.h }];
+  const stack = (stackHalf / 100) * VH >= 160 && [{ x: w.x, y: w.y, w: w.w, h: stackHalf }, { x: w.x, y: w.y + stackHalf + gy, w: w.w, h: stackHalf }];
+  return ((w.w / 100) * VW >= (w.h / 100) * VH ? side || stack : stack || side) || null;
+}
+/* A new teammate beside its team (teams.js): its live style's slot, else beside, out of the owner's view (A4.3). */
+function besideSpot(ws, w) {
+  return arranger.slot(ws, w.zone || null, w.type, geo(w), w) || arranger.spawnBeside(ws, w.zone || null, w, w.type, null, true);
+}
+/* A fork split with its parent: the parent's rect halved along its longer side, when both halves keep a terminal's floor. */
+function splitHalves(w) {
+  const halves = splitRect(w), f = arranger.floorPx('term');
+  return halves && halves.every((r) => (r.w / 100) * VW >= f.w && (r.h / 100) * VH >= f.h) ? halves : null;
+}
+let ctxEl = null, ctxItems = [];
+function agentItems(ws, w) {
+  const items = [];
+  if (canFork(w)) {
+    items.push(findWin(ws, w.id) ? { label: 'fork', hint: 'opens beside it', run: () => forkWin(ws, w) }
+      : { label: 'fork', hint: 'opens here', run: () => forkSession({ sessionId: w.sessionId, cwd: w.cwd, title: termTitle(w), where: w.where, host: w.host }) });
+    if (findWin(ws, w.id) && splitHalves(w)) items.push({ label: 'fork, split in two', hint: 'it takes half', run: () => forkWin(ws, w, true) });
+  }
+  if (isTerm(w) && w.cmd === 'claude' && w.sessionId) items.push({ label: 'copy resume command', hint: `${w.sessionId.slice(0, 8)}…`, run: () => copyResume(w) });
+  if (sleepable(w)) {
+    if (w.hibernated) items.push({ label: 'wake', hint: '', run: () => wakeWin(ws, w) });
+    else if (!w.awake) items.push({ label: 'hibernate', hint: '', run: () => hibernateByHand(ws, w) });
+    items.push(w.awake ? { label: 'let it hibernate', hint: '', run: () => keepAwake(w, false) } : { label: 'keep awake', hint: '', run: () => keepAwake(w, true) });
+  }
+  return items;
+}
+function openCtx(e, ws, w) {
+  const items = window.FlowSidebar ? window.FlowSidebar.windowItems(ws, w) : agentItems(ws, w);
+  showMenu(e, [...(groups ? groups.menuItems(ws, w) : []), ...items, ...(arranger && findWin(ws, w.id) ? arranger.windowItems(ws, w) : [])]);
+}
+function showMenu(e, items) {
+  if (!items.length) return;
+  e.preventDefault();
+  closeCtx();
+  ctxItems = items;
+  ctxEl = document.createElement('div');
+  ctxEl.className = 'ctx';
+  ctxEl.innerHTML = items.map((it, i) => `<button data-i="${i}">${esc(it.label)}<span class="k">${esc(it.hint)}</span></button>`).join('');
+  ctxEl.addEventListener('click', (ev) => {
+    const b = ev.target.closest('button');
+    const it = b && ctxItems[+b.dataset.i];
+    closeCtx();
+    if (it) it.run();
+  });
+  document.body.appendChild(ctxEl);
+  const m = ctxEl.getBoundingClientRect();
+  ctxEl.style.left = Math.max(6, Math.min(e.clientX, innerWidth - m.width - 6)) + 'px';
+  ctxEl.style.top = Math.max(6, Math.min(e.clientY, innerHeight - m.height - 6)) + 'px';
+  document.addEventListener('pointerdown', ctxOutside, true);
+  document.addEventListener('keydown', ctxKey, true);
+  window.addEventListener('blur', closeCtx);
+}
+/* What to type in any terminal to get back into this conversation, as main builds it (the claude Flow runs, in the
+   transcript's folder, over ssh for a window on another host); with no transcript there is nothing to copy. */
+function copyResume(w) {
+  flow.term.resumeCommand(w.sessionId, { host: w.host, cwd: w.cwd }).then((r) => {
+    if (r.command) copyText(r.command);
+    else toast(r.error);
+  }, (err) => console.error('could not build the resume command', err));
+}
+/* text can come after an ssh round trip (a VM window's resume command), when the page may no longer be focused, which
+   navigator.clipboard refuses; main writes it then */
+function copyText(text) {
+  (document.hasFocus() ? navigator.clipboard.writeText(text) : flow.writeClipboardText(text)).catch((err) => {
+    console.error('copying to the clipboard failed', err);
+    toast(`could not copy: ${(err && err.message) || err}`, 6000);
+  });
+}
+function closeCtx() {
+  if (!ctxEl) return;
+  ctxEl.remove();
+  ctxEl = null;
+  ctxItems = [];
+  document.removeEventListener('pointerdown', ctxOutside, true);
+  document.removeEventListener('keydown', ctxKey, true);
+  window.removeEventListener('blur', closeCtx);
+}
+function ctxOutside(e) {
+  if (ctxEl && !ctxEl.contains(e.target)) closeCtx();
+}
+function ctxKey(e) {
+  if (e.key !== 'Escape') return;
+  e.preventDefault();
+  e.stopPropagation();
+  closeCtx();
+}
+
+/* ---------- spawning from the dock and the menu ---------- */
+/* at: a point on the desktop in % ({ x, y }), from a right-click there or a dock button carried there (at.hand: where
+   the hand let go); without it the window takes the first free spot. at.start: before the first window; at.end: past the
+   last window, where park puts one. A new window the owner can see takes the keys, ready to type; one that lands out of
+   view, as at the start or end often does, leaves the view, the front and the keys as they are (lead, Nov 5). */
+/* o (the workspace agent, src/space/ctl.js): { rect: its place and size, extra: fields of the window }, in workspace
+   ws, which need not be the one on screen. */
+function spawn(kind, at, ws, o) {
+  return kind === 'inside' ? spawnNow(kind, at) : board(() => spawnNow(kind, at, ws, o));
+}
+function spawnNow(kind, at, ws = WS[cur], o = {}) {
+  if (!ws) return null;
+  // a new workspace inside the one on screen, from the dock or the menu
+  if (kind === 'inside') return addChild(ws);
+  const edge = !!(at && (at.start || at.end)), was = edge && frontWin();
+  // the agent's "space" is a workspace of the tree (its id); a window it opens there goes into that workspace
+  if (o.zone && idx(o.zone) >= 0) ws = WS[idx(o.zone)];
+  /* where it opens (arranger.js, PRINCIPLES.md A4): where the workspace agent puts it (o.rect); at the start or the end
+     when asked; exactly on the outline the hand was shown; at a point the hand gave, a corner there (it counts as placed
+     by hand); else a live style's slot, else beside the window in front, else the free place nearest the middle of the
+     view. Nothing else moves for it. */
+  const sp = null, extra = o.extra || {}, hand = !!(at && !at.start && !at.end);
+  const front = ws === WS[cur] && frontWin();
+  const place = (w, h, type) => (o.rect ? o.rect : at && at.start ? startSpot(ws, w, h) : at && at.end ? endSpot(ws, w, h) : at && at.direct ? at.direct
+    : at ? arranger.spawnAt(ws, sp, type, at, { w, h }, at.outlined ? 'tl' : 'auto')
+      : arranger.slot(ws, sp, type, { w, h }, front && front.w) || arranger.spawnCenter(ws, sp, type, { w, h }));
+  /* A window carried out of the dock lands exactly on the outline the hand was shown (lead, Nov 2 19:2x), at the board's
+     scale: the hand chose its size there. Made any other way (a click on the dock, the board's menu, a key), far out it
+     opens readable over its spot (lensOpen). */
+  const readable = (w) => (at && at.outlined ? true : lensOpen(ws, w));
+  const shown = (w) => {
+    if (at && at.direct) { bringFront(ws, w); keysTo(ws, w); return readable(w); }
+    if (edge && !wholly(ws, w)) { if (was) bringFront(ws, was.w); return false; }
+    focusWin(ws, w);
+    return readable(w);
+  };
+  if (kind === 'note' || kind === 'page') {
+    const n = kind === 'page' ? { id: newId('n'), kind, title: 'new page', url: '', body: '' } : { id: newId('n'), kind, title: 'new note', body: '' };
+    ws.notes.unshift(n);
+    const w = addWindow(ws, { id: newId('w'), type: kind, noteId: n.id, ...place(arranger.defaultSize(kind).w, arranger.defaultSize(kind).h, kind), ...(hand ? { placed: Date.now() } : {}), ...extra }, null, sp);
+    const r = WIN.get(w.id);
+    if (shown(w)) {
+      if (kind === 'page') { if (r.page) r.page.focusAddress(); }
+      else { const f = r.el.querySelector('.ntitle'); if (f) { f.focus({ preventScroll: true }); selectAll(f); } }
+    }
+    renderSidebar();
+    return w;
+  }
+  if (kind === 'agent' || kind === 'team' || kind === 'shell') {
+    const team = kind === 'team', shell = kind === 'shell';
+    const w = addWindow(ws, { id: newId('w'), type: team ? 'team' : 'term', title: '', ...window.FlowTeams.runsOn(ws), note: '', cmd: shell ? 'shell' : 'claude', ...(shell ? {} : { sessionId: uuid() }), ...place(team ? 46 : 36, team ? 50 : 44) });
+    const r = WIN.get(w.id);
+    if (shown(w) && r.term) r.term.focus();
+    renderSidebar();
+    return w;
+  }
+  return null;
+}
+/* ---------- zoomed out, a new window is drawn at actual size where it is made ---------- */
+/* Owner, Nov 7 02/10: zoomed out, a new note, page or agent must not come out tiny; MAC_NOTES 54: readable where it is
+   made, no forced zoom-in. The board zoom scales what a window shows with it, so a window made larger in the model would
+   still be unreadable, and over-zoomed once the owner pinched back ("does this new one then get over zoomed"). So it is
+   made at its usual size where it belongs, and drawn at actual size over that spot (centred on it, kept on screen) while
+   the hand works in it: typing, reading. As soon as the hand goes anywhere else (a press outside it, on its resize grip
+   or its title bar, a pinch, the view panned, another space) it settles into its place, the same scale as everything
+   around it. Nothing about it is saved: the model is the window's usual place and size throughout. */
+const LENS_Z = 0.75;   // further out than this, a window at its usual size is too small to read
+let lens = null;       // { ws, w, view }
+const lensView = (ws) => { const v = nav.visible(ws); return `${ws.id}|${v.x}|${v.y}|${v.z}`; };
+function lensPlace() {
+  const r = lens && WIN.get(lens.w.id);
+  if (!r) return;
+  const v = nav.visible(lens.ws), z = v.z, g = geo(lens.w), m = 12;
+  const x = (g.x / 100) * VW, y = (g.y / 100) * VH, W = (g.w / 100) * VW, H = (g.h / 100) * VH;
+  const vx = (v.x / 100) * VW, vy = (v.y / 100) * VH;
+  const L = clamp((x + W / 2 - vx) * z - W / 2, m, Math.max(m, VW - m - W));
+  const T = clamp((y + H / 2 - vy) * z - H / 2, m, Math.max(m, VH - m - H));
+  r.el.style.transformOrigin = '0 0';
+  r.el.style.transform = `translate(${L / z + vx - x}px, ${T / z + vy - y}px) scale(${1 / z})`;
+}
+function lensOpen(ws, w) {
+  lensClose();
+  const r = WIN.get(w.id);
+  if (!r || nav.zoom(ws) >= LENS_Z || !wholly(ws, w)) return true;
+  lens = { ws, w, view: lensView(ws) };
+  r.el.classList.add('lens', 'lensanim');
+  requestAnimationFrame(() => { if (lens && lens.w === w) lensPlace(); });
+  const watch = () => {
+    if (!lens || lens.w !== w) return;
+    if (WS[cur] !== ws || !ws.windows.includes(w) || !r.el.isConnected || lensView(ws) !== lens.view) { lensClose(); return; }
+    requestAnimationFrame(watch);
+  };
+  requestAnimationFrame(watch);
+  return true;
+}
+function lensClose() {
+  if (!lens) return;
+  const r = WIN.get(lens.w.id);
+  lens = null;
+  if (!r) return;
+  const el = r.el;
+  el.classList.add('lensanim');
+  el.style.transform = '';
+  const done = () => { if (!el.style.transform) el.classList.remove('lens', 'lensanim'); };
+  el.addEventListener('transitionend', done, { once: true });
+  setTimeout(done, 400);
+}
+window.addEventListener('pointerdown', (e) => {
+  if (!lens) return;
+  const r = WIN.get(lens.w.id), inside = !!(r && r.el.contains(e.target));
+  // outside it, on its resize grip, or on its title bar (a drag moves it on the board, at the board's scale): it settles
+  if (!inside || e.target.closest('.rz') || (e.target.closest('.tb') === r.tb && !e.target.closest('[data-l], button'))) lensClose();
+}, true);
+window.addEventListener('wheel', (e) => { if (lens && e.ctrlKey) lensClose(); }, { capture: true, passive: true });
+/* A dock button carried out of the dock makes its window where it is let go. Its outline follows the hand, held by the
+   title bar: on open desktop it opens there, in a gap between windows it sits beside the first and what is past it
+   makes way (placeRoom), at the right side of the view it goes past the last window (spawn at.end), and back on the
+   dock or off the desktop nothing is made. A press that does not travel is the button's click. The press takes no
+   focus, so unless a new window opens in view, the keys stay with the window in use (lead, Nov 2). */
+/* Is a window of the space on screen wholly in view? */
+function wholly(ws, w) {
+  const v = nav.visible(ws), g = geo(w);
+  return g.x >= v.x - 0.05 && g.x + g.w <= v.x + v.w + 0.05 && g.y >= v.y - 0.05 && g.y + g.h <= v.y + v.h + 0.05;
+}
+/* what the dock makes, at the kind's own size (arranger.defaultSize, PRINCIPLES.md A4.9), as [w, h] in % */
+const DOCK_KINDS = ['agent', 'shell', 'team', 'note', 'page'];
+const dockSize = (kind) => { if (!DOCK_KINDS.includes(kind)) return null; const d = arranger.defaultSize(kind); return [d.w, d.h]; };
+let dockCarried = false;
+function carryFromDock(e, b) {
+  const kind = b.dataset.k, size = dockSize(kind), ws = WS[cur], dock = $('dock');
+  if (!size || !ws || SOLO || e.button !== 0 || !e.isTrusted) return;
+  e.preventDefault();
+  if (dragging) return;
+  setDragging(true);
+  const sx = e.clientX, sy = e.clientY, keys = document.activeElement;
+  let ghost = null, drop = null, lx = sx, ly = sy, paintFrame = null, finished = false;
+  /* Past the board's left side (over the sidebar) is its left edge, as past its right side is the right edge: the right
+     ends at the screen, the left beside the sidebar, where a hand easily overshoots the edge band. */
+  const onBoard = (cx, cy) => {
+    const r = viewport.getBoundingClientRect();
+    return cx < r.left && cx >= 0 && cy >= r.top && cy <= r.bottom ? r.left : cx;
+  };
+  const dropAt = (cx, cy) => {
+    const r = viewport.getBoundingClientRect(), d = dock.getBoundingClientRect();
+    cx = onBoard(cx, cy);
+    if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom || (cx >= d.left - 20 && cx <= d.right + 20 && cy >= d.top - 20)) return null;
+    const side = nav.sideOf(cx);
+    if (side === -1) return { start: true };
+    if (side === 1) return { end: true };
+    const hand = nav.toSpace(ws, cx, cy), at = { x: hand.x - size[0] / 2, y: hand.y - (14 / nav.zoom(ws) / VH) * 100, hand };
+    const direct = at.x < 0 || at.y < 4.5;
+    return direct ? { at: { ...at, direct: { x: at.x, y: at.y, w: size[0], h: size[1] } }, spot: { x: at.x, y: at.y, w: size[0], h: size[1] } }
+      : { at, spot: arranger.spawnAt(ws, curSpace(ws), kind === 'agent' || kind === 'shell' ? 'term' : kind, at, { w: size[0], h: size[1] }, 'tl') };
+  };
+  const paint = () => {
+    paintFrame = null;
+    drop = dropAt(lx, ly);
+    const v = nav.visible(ws), k = v.z, g = ghost.style;
+    g.display = drop ? '' : 'none';
+    if (!drop) return;
+    const box = drop.start ? { x: v.x - size[0] + 24 / k / VW * 100, y: nav.toSpace(ws, lx, ly).y - (14 / k / VH) * 100, w: size[0], h: size[1] }
+      : drop.end ? { x: v.x + v.w - 24 / k / VW * 100, y: nav.toSpace(ws, lx, ly).y - (14 / k / VH) * 100, w: size[0], h: size[1] } : drop.spot;
+    g.left = ((box.x - v.x) / 100) * VW * k + 'px';
+    g.top = ((box.y - v.y) / 100) * VH * k + 'px';
+    g.width = (box.w / 100) * VW * k + 'px';
+    g.height = (box.h / 100) * VH * k + 'px';
+  };
+  const schedulePaint = () => { if (paintFrame == null) paintFrame = requestAnimationFrame(paint); };
+  const move = (ev) => {
+    if (!ghost) {
+      if (Math.hypot(ev.clientX - sx, ev.clientY - sy) < 6) return;
+      ghost = document.createElement('div');
+      ghost.style.cssText = 'position:absolute;pointer-events:none;z-index:60;border:1px dashed rgba(255,255,255,.4);border-radius:10px;background:rgba(255,255,255,.04)';
+      viewport.appendChild(ghost);
+    }
+    lx = ev.clientX;
+    ly = ev.clientY;
+    schedulePaint();
+    feedEdgePan(ws, onBoard(ev.clientX, ev.clientY), ev.clientY, schedulePaint);
+  };
+  const finish = (commit) => {
+    if (finished) return;
+    finished = true;
+    stopEdgePan(ws);
+    if (paintFrame != null) {
+      cancelAnimationFrame(paintFrame);
+      paintFrame = null;
+      if (commit && ghost) paint();
+    }
+    setDragging(false);
+    if (!ghost) return;
+    ghost.remove();
+    dockCarried = true;
+    setTimeout(() => { dockCarried = false; }, 0);
+    const made = board(() => {
+      const m = commit && drop ? spawn(kind, drop.start ? { start: true, outlined: true } : drop.end ? { end: true, outlined: true } : { ...drop.at, outlined: true }) : null;
+      if (m && drop.at && drop.at.direct) { keepSpaceOrigin(ws); sizeCanvas(ws); save(); }
+      return m;
+    });
+    if ((!made || ((drop.start || drop.end) && !wholly(ws, made))) && keys && keys !== document.body && keys.isConnected && document.activeElement !== keys) keys.focus({ preventScroll: true });
+  };
+  FlowNav.follow(e, b, move, () => finish(true), () => finish(false));
+}
+/* A wheel over a page behind another window scrolls that page. The shield that keeps a first click out of it (app.css
+   .pgv::after) would take the wheel, so a copy goes on to the page shown there. The wheel itself still reaches nav, which
+   reads the gesture from it at its true time: vertical stays the page's, sideways is the swipe. The page's own report
+   back (onWheel) says it is behind, which nav leaves out. */
+function backPageWheel(e) {
+  if (e.ctrlKey || document.body.classList.contains('busy') || !(e.target instanceof Element) || !e.target.classList.contains('pgv')) return;
+  // every wheel of a swipe nav took is the swipe's, its tail over a page included
+  if (nav.swiping(e.timeStamp)) return;
+  const win = e.target.closest('.win');
+  const wv = win && !win.classList.contains('front') && e.target.querySelector('webview:not(.off)');
+  // a page not loaded yet can't take it: the wheel goes on to nav
+  if (!wv || !livePage(WIN.get(win.dataset.id))) return;
+  e.preventDefault();
+  const b = wv.getBoundingClientRect(), s = b.width / (wv.offsetWidth || b.width) || 1;
+  const k = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1;
+  const input = { type: 'mouseWheel', x: Math.round((e.clientX - b.left) / s), y: Math.round((e.clientY - b.top) / s),
+    deltaX: -e.deltaX * k, deltaY: -e.deltaY * k, hasPreciseScrollingDeltas: true, canScroll: true };
+  // passed on once nav has seen this wheel too: a sideways swipe over a page behind moves to the next space and the
+  // page gets none of it, its first wheel included (lead 08:5x)
+  setTimeout(() => {
+    if (nav.swiping(e.timeStamp)) return;
+    try {
+      wv.sendInputEvent(input);
+    } catch (err) {
+      console.error(`could not pass a wheel on to the page in ${win.dataset.id}`, err);
+    }
+  }, 0);
+}
+/* Right-click on the empty desktop: make something right there. */
+function desktopCtx(e) {
+  if (SOLO || e.target.closest('.win, .ctx, #dock')) return;
+  const ws = WS[cur];
+  if (!ws) return;
+  const r = viewport.getBoundingClientRect();
+  const at = nav.toSpace(ws, e.clientX, e.clientY);
+  showMenu(e, [
+    { label: 'new agent', hint: '', run: () => spawn('agent', at) },
+    { label: 'new shell', hint: '', run: () => spawn('shell', at) },
+    { label: 'new team', hint: '', run: () => spawn('team', at) },
+    { label: 'new note', hint: '', run: () => spawn('note', at) },
+    { label: 'new page', hint: '', run: () => spawn('page', at) },
+    { label: 'new workspace inside', hint: '', run: () => spawn('inside') },
+    ...(nav.canCut(ws, at) ? [{ label: 'remove empty space here', hint: '\u2325 drag', run: () => nav.cutAt(ws, at) }] : []),
+    { label: 'add space here', hint: '\u2325 drag', run: () => nav.addAt(ws, at, 100) },
+    { label: 'more workspace to the right', hint: '', run: () => nav.extendRight(ws) },
+    ...(groups ? [{ label: 'see whole workspace', hint: '\u21e71', run: () => groups.seeAll(ws) }] : []),
+    ...(arranger ? [{ label: 'arrange\u2026', hint: '\u2303\u2318A', run: () => arranger.open() }] : []),
+  ]);
+}
+/* A link clicked in a terminal opens a page window of its own (lead, item 1): the first beside the terminal, each later
+   one beside the page the link before it opened, while that page is open in the same workspace. */
+function openLink(id, url) {
+  const L = locate(id);
+  if (!L) return;
+  const P = L.w.linkTo && locate(L.w.linkTo);
+  const prev = P && P.ws === L.ws && P.w.type === 'page' ? P.w : null;
+  const pw = openPageWin(L.ws, url, L.w, prev);
+  if (pw) { L.w.linkTo = pw.id; save(); }
+}
+/* ⌘T: a tab in the page window that has the keys; anywhere else a page window of its own, as the dock's page button
+   makes (lead, item 1). */
+function newPage() {
+  const f = frontWin();
+  const r = f && f.w.type === 'page' && WIN.get(f.w.id);
+  // the page has the keys, or the left sidebar has them on its row
+  const inList = !!r && window.FlowSidebar && window.FlowSidebar.keysAt && window.FlowSidebar.keysAt() === f.w;
+  if (r && r.page && (r.el.contains(document.activeElement) || inList)) { r.page.newTab(''); r.page.focusAddress(); return f.w; }
+  return spawn('page');
+}
+function frontWin() {
+  const ws = WS[cur];
+  if (!ws) return null;
+  const w = ws.windows.find((o) => { const el = elOf(o); return el && el.classList.contains('front') && el.style.display !== 'none'; });
+  return w ? { ws, w } : null;
+}
+/* Select All (⌘A): in a terminal, what it shows; elsewhere in this window, what has the keys. A page's own text is
+   selected by main, which knows the page has the keys. */
+const isEditingTarget = (el) => !!(el && el.closest && el.closest('[contenteditable], input, textarea, .xterm'));
+function selectAll() {
+  const a = document.activeElement;
+  const r = a && [...WIN.values()].find((x) => x.el.contains(a));
+  if (r && r.term && typeof r.term.selectAll === 'function') r.term.selectAll();
+  else document.execCommand('selectAll');
+}
+const askKey = (n) => !!(window.FlowAsk && window.FlowAsk.menuKey(n));
+function withFrontPage(fn) {
+  const f = frontWin();
+  const r = f && WIN.get(f.w.id);
+  return r && r.page ? fn(r.page) : undefined;
+}
+/* Where the pointer last was over this window's own page, in client px: exact over the board, notes and terminals;
+   over a page, where it went into that page's window. */
+let pointerAt = null;
+for (const type of ['pointermove', 'pointerdown']) window.addEventListener(type, (e) => { pointerAt = { x: e.clientX, y: e.clientY }; }, { capture: true, passive: true });
+document.documentElement.addEventListener('mouseleave', () => { pointerAt = null; });
+/* ⌘0 (View, Actual Size): a zoomed board comes back to 100% first, around the pointer when it is over the board (owner,
+   Dec 18: one way back from any zoom); at 100%, the front page's own zoom, as before. */
+function zoomReset() {
+  const ws = WS[cur];
+  if (ws && nav && nav.zoom(ws) !== 1) nav.actualSize(ws, pointerAt);
+  else withFrontPage((p) => p.zoom(0));
+}
+/* The box a double tap on window id fills the view with: its group's (groups.js, with the frame's margin), else its
+   agent team's (the team and every window that is its teammate or sits with it, teams.js), else its own. */
+function fitBox(ws, id) {
+  const w = ws.windows.find((x) => x.id === id);
+  if (!w) return null;
+  const g = groups && (ws.groups || []).find((x) => x.ids.includes(id));
+  const gb = g && groups.box(ws, g);
+  if (gb) return gb;
+  const lead = w.type === 'team' ? w.id : (w.mate && w.mate.lead) || w.group;
+  const team = lead ? ws.windows.filter((o) => o.id === lead || (o.mate && o.mate.lead === lead) || o.group === lead) : [];
+  const gs = (team.length ? team : [w]).map(geo);
+  const x0 = Math.min(...gs.map((r) => r.x)), y0 = Math.min(...gs.map((r) => r.y));
+  return { x: x0, y: y0, w: Math.max(...gs.map((r) => r.x + r.w)) - x0, h: Math.max(...gs.map((r) => r.y + r.h)) - y0 };
+}
+/* A two-finger double tap (touch.js tap2, at the pointer): on bare board the board comes back to 100% around it; on a
+   window or a group's frame while zoomed out, the view glides until that window, its group or its team fills it, never
+   past 100% (owner, Dec 18: "double tap ... zooms into that window, or the whole group, from zoomed out"). At 100% and
+   closer a window leaves the tap to its page (back or forward on the swipe that follows, guest-preload.js). */
+function doubleTap(at) {
+  const ws = WS[cur], el = ws && nav && document.elementFromPoint(at.x, at.y);
+  if (!el || !viewport.contains(el) || el.closest('.away')) return;
+  const z = nav.zoom(ws), win = el.closest('.win'), frame = el.closest('.gframe');
+  if (!win && !frame) {
+    if (z !== 1 && el.closest('.ws')) nav.actualSize(ws, at);
+    return;
+  }
+  if (z >= 1) return;
+  const g = frame && (ws.groups || []).find((x) => x.id === frame.dataset.group);
+  const box = win ? fitBox(ws, win.dataset.id) : g && groups ? groups.box(ws, g) : null;
+  if (box) nav.frameTo(ws, box);
+}
+const MENU = {
+  'new-agent': () => spawn('agent'),
+  'new-team': () => spawn('team'),
+  'new-shell': () => spawn('shell'),
+  'new-note': () => spawn('note'),
+  'new-page': () => newPage(),
+  'arrange': () => arranger && arranger.open(),
+  ...Object.fromEntries([1, 2, 3, 4, 5, 6, 7].map((n) => [`arrange-${n}`, () => arranger && arranger.applyKey(n)])),
+  'pin': () => { const f = frontWin(); if (f && arranger) arranger.togglePin(f.ws, f.w); },
+  'new-page-window': () => spawn('page'),
+  'select-all': () => selectAll(),
+  undo: () => {
+    if (boardStep(true, 'menu')) return;
+    const N = window.FlowNotes;
+    if (N && typeof N.undo === 'function' && N.undo(document.activeElement)) return;
+    const a = document.activeElement;
+    if (isEditingTarget(a)) { document.execCommand('undo'); return; }
+    if (performance.now() - spaceUndoneAt < 400) return;
+    if (spaceUndoFirst()) undoSpace();
+    else if (workspaceUndoReady()) undoWorkspaceClose();
+    else document.execCommand('undo');
+  },
+  redo: () => { if (boardStep(false, 'menu')) return; const N = window.FlowNotes; if (!(N && typeof N.redo === 'function' && N.redo(document.activeElement))) document.execCommand('redo'); },
+  'tab-next': () => withFrontPage((p) => p.stepTab && p.stepTab(1)),
+  'tab-prev': () => withFrontPage((p) => p.stepTab && p.stepTab(-1)),
+  // ⌘1-⌘9 open Ask's sources while its panel is up (ask.js menuKey), else the front page's tabs
+  ...Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8].map((k) => [`tab-${k}`, () => askKey(k) || withFrontPage((p) => p.showTab && p.showTab(k))])),
+  'tab-last': () => askKey(9) || withFrontPage((p) => p.showTab && p.showTab(9)),
+  // a page window closed in the last 10 s with typing its site guards comes back first, else the front page's tab
+  'tab-reopen': () => reopenHeld() || withFrontPage((p) => p.reopenTab && p.reopenTab()),
+  'page-print': () => withFrontPage((p) => p.print && p.print()),
+  'beside-right': () => besideKeys && besideKeys.key('right'),
+  'beside-left': () => besideKeys && besideKeys.key('left'),
+  'beside-above': () => besideKeys && besideKeys.key('above'),
+  'beside-below': () => besideKeys && besideKeys.key('below'),
+  'new-inside': () => spawn('inside'),
+  'save-page': () => withFrontPage((p) => p.save()),
+  'new-workspace': () => newWorkspace(),
+  'close-window': () => {
+    const f = frontWin();
+    const r = f && WIN.get(f.w.id);
+    if (r && r.page && r.page.closeTab()) return;
+    if (f) closeAsked(f.ws, f.w);
+    else if (SOLO) window.close();
+  },
+  'page-zoom-in': () => withFrontPage((p) => p.zoom(1)),
+  'page-zoom-out': () => withFrontPage((p) => p.zoom(-1)),
+  'page-zoom-reset': () => zoomReset(),
+  search: () => openSearch(),
+  'toggle-sidebar': () => toggleSidebar(),
+  ports: () => window.FlowPorts.toggle(),
+  'next-ws': () => step(1),
+  'prev-ws': () => step(-1),
+  'reload-page': () => withFrontPage((p) => p.reload()),
+  'page-back': () => withFrontPage((p) => p.back()),
+  'page-forward': () => withFrontPage((p) => p.forward()),
+  'focus-address': () => withFrontPage((p) => p.focusAddress()),
+  find: () => { const f = frontWin(); const r = f && WIN.get(f.w.id); if (!r) return; if (r.page) r.page.find(); else if (r.term) r.term.find(); },
+  // View > Hibernate Away Workspaces (minutes; 0 never)
+  ...Object.fromEntries([1, 5, 15, 30, 0].map((m) => [`hibernate-after-${m}`, () => { ui.hibernateMin = m; save(); }])),
+};
+
+/* ---------- other Flow windows saved: patch this one in place, keeping live bodies ---------- */
+function patchObj(o, d, keep) {
+  Object.keys(o).forEach((k) => { if (!(k in d) && !keep.includes(k)) delete o[k]; });
+  Object.keys(d).forEach((k) => { if (!keep.includes(k)) o[k] = d[k]; });
+  return o;
+}
+function applyRemote(s) {
+  if (!s || s.v !== 12 || !Array.isArray(s.ws)) return;
+  /* An edit here is still waiting for its save: send it against the state it was made on, so the store merges both, and
+     take the merged copy the store sends back instead of this one, which would drop the edit. */
+  if (saveTimer) {
+    sendSave();
+    return;
+  }
+  stateBase = JSON.parse(JSON.stringify(s));
+  window.FlowNotes.remote(s.pages);
+  window.FlowTrash.load(s.trash);
+  const focused = document.activeElement && document.activeElement.closest ? document.activeElement.closest('.ned') : null;
+  const fkey = focused ? focused.dataset.key : '';
+  const atId = WS[cur] ? WS[cur].id : null;
+  const localWs = new Map(WS.map((ws) => [ws.id, ws]));
+  const localWin = new Map(), localNote = new Map();
+  WS.forEach((ws) => {
+    [...ws.windows, ...ws.closed].forEach((w) => localWin.set(w.id, w));
+    ws.notes.forEach((n) => localNote.set(n.id, n));
+  });
+  // a page live here is the one place its tabs are current: another window's save can carry an older copy
+  const winKeep = (id) => [...(busy.has(id) ? ['x', 'y', 'w', 'h', 'max'] : []), ...(fkey === `win:${id}` ? ['note'] : []),
+    ...(livePage(WIN.get(id)) ? ['tabs', 'tab'] : [])];
+  const noteKeep = (id) => [...(fkey === `note:${id}` ? ['body'] : []), ...(fkey === `title:${id}` ? ['title', 'titleSet'] : [])];
+  // Each Flow window owns which workspace it shows and every view it has used. Main and pop-outs merge the workspaces'
+  // contents, but a save from another window never switches or moves this window's board.
+  const wsKeep = ['at', 'pan', 'panY', 'zoom'];
+  const reuse = (list, map, keep) => (list || []).map((x) => (map.has(x.id) ? patchObj(map.get(x.id), x, keep(x.id)) : x));
+  const mergeNode = (d) => {
+    const old = localWs.get(d.id);
+    const merged = {
+      ...d,
+      windows: reuse(d.windows, localWin, winKeep),
+      closed: reuse(d.closed, localWin, () => []),
+      notes: reuse(d.notes, localNote, noteKeep),
+      children: (d.children || []).map(mergeNode),
+    };
+    untile(merged);
+    if (!old) return merged;
+    const views = FlowNav.viewOf(old);
+    patchObj(old, merged, wsKeep);
+    if (SEC.has(old.id)) Object.assign(old, views);
+    if (SOLO && soloBase.has(old.id)) soloBase.set(old.id, FlowNav.viewOf(d));
+    return old;
+  };
+  TOPS = s.ws.map(mergeNode);
+  relist();
+  ui.hinted = ui.hinted || !!(s.ui && s.ui.hinted);
+  // which workspace the main window shows, and its sidebar, are the main window's: a pop-out carries them on as the
+  // main window last saved them, so a pop-out's save never puts back what the main window showed when it opened
+  if (SOLO && s.ui) { if (s.ui.at) ui.at = s.ui.at; ui.sbHidden = !!s.ui.sbHidden; }
+  if (!SOLO) cur = Math.max(0, idx(atId));
+  else if (idx(SOLO) < 0) { window.close(); return; }
+  else cur = shown().some((ws) => ws.id === atId) ? idx(atId) : idx(SOLO);
+
+  const keepWs = new Set(shown().map((ws) => ws.id));
+  SEC.forEach((sx, id) => {
+    if (keepWs.has(id)) return;
+    sx.sec.remove();
+    SEC.delete(id);
+  });
+  orderSections();
+  shown().forEach((ws) => {
+    if (!SEC.has(ws.id)) track.appendChild(buildWS(ws));
+    const sx = SEC.get(ws.id);
+    if (sx.sec.style.background !== ws.bg) sx.sec.style.background = ws.bg;
+    ws.windows.forEach((w) => {
+      const r = WIN.get(w.id);
+      if (!r) {
+        buildWin(ws, w);
+        ensureBody(ws, w);
+        return;
+      }
+      if (r.el.parentElement !== sx.canvas) {
+        sx.canvas.appendChild(r.el);
+        if (r.page) { r.page.dispose(); r.page = null; r.vis = null; }
+      }
+      ensureBody(ws, w);
+      renderTitle(ws, w);
+      fillEditors(ws, w);
+      r.el.classList.toggle('noted', !!w.noted);
+      r.el.classList.toggle('pinned', !!w.pin);
+    });
+  });
+  const live = new Set();
+  shown().forEach((ws) => ws.windows.forEach((w) => live.add(w.id)));
+  [...WIN.keys()].forEach((id) => {
+    if (live.has(id)) return;
+    const r = WIN.get(id);
+    disposeBody(r);
+    r.el.remove();
+    WIN.delete(id);
+  });
+  layoutAll();
+  orderSections();
+  jumpTo(cur);
+  syncVisible();
+  renderNav();
+  renderSidebar();
+  edges();
+}
+
+/* ---------- start ---------- */
+let resolveReady;
+const ready = new Promise((r) => { resolveReady = r; });
+window.__flow = {
+  ready,
+  nav: () => nav,
+  arranger: () => arranger,
+  reopen: (wid) => reopen(WS[cur], wid),
+  state: () => snapshot(),
+  // the i-th top-level workspace, where it was last (tests); goNode goes to any workspace of the tree
+  go: (i) => (TOPS[i] ? goNode(landing(TOPS[i])) : false),
+  spawn: (kind) => { const w = spawn(kind); return w ? w.id : null; },
+  openPage: (url) => { const w = openPageWin(WS[cur], url); return w ? w.id : null; },
+  /* The tree: { id, name, children } from the top, the one on screen, and its moves, for tests and the agents. */
+  tree: () => { const t = (n) => ({ id: n.id, name: n.name, windows: n.windows.length, children: childrenOf(n).map(t) }); return TOPS.map(t); },
+  current: () => (WS[cur] ? WS[cur].id : null),
+  goNode: (id) => goNode(WS[idx(id)]),
+  addChild: (id, name) => { const ws = addChild(WS[idx(id)], false); if (ws && name) { ws.name = name; renderNav(); renderSidebar(); save(); } return ws ? ws.id : null; },
+  moveNode: (id, parentId, index) => moveNode(WS[idx(id)], parentId == null ? null : parentId, index),
+  closeWorkspace: (id) => closeWorkspace(WS.find((ws) => ws.id === id)),
+  archive: (id) => window.FlowTrash.archive(WS.find((ws) => ws.id === id)),
+  unarchive: (id, show) => window.FlowTrash.unarchive(WS.find((ws) => ws.id === id), { show: !!show }),
+  undoWorkspaceClose: () => undoWorkspaceClose(),
+  workspaceUndo: () => { const u = (ui.workspaceUndos || []).at(-1), e = u && window.FlowTrash.list().find((x) => x.ws.id === u.trash); return e ? cloneModel(e.ws) : null; },
+  windows: () => WS.flatMap((ws) => ws.windows.map((w) => {
+    const n = w.noteId ? noteById(ws, w.noteId) : null;
+    const r = WIN.get(w.id);
+    return { id: w.id, type: w.type, ws: ws.id, top: topOf(ws).id, title: winTitle(ws, w), url: n && n.kind === 'page' ? n.url : undefined, noteId: w.noteId, sessionId: w.sessionId, built: !!r, visible: !!(r && r.vis),
+      hibernated: !!w.hibernated, awake: !!w.awake };
+  })),
+  /* batch 29: hibernate(id) { ok, reason? }; wake(id) { ok, error? } once attached when it shows; the workspace ones one
+     result per window tried; hibernateAfter(ms) a test's delay, checked every second (null ends it) */
+  hibernate: (id, opts) => { const L = locateAny(id); return L ? hibernateWin(L.ws, L.w, !!(opts && opts.byHand)) : Promise.resolve({ ok: false, reason: `there is no window ${id}` }); },
+  wake: (id) => { const L = locateAny(id); return L ? wakeWin(L.ws, L.w) : Promise.resolve({ ok: false, error: `there is no window ${id}` }); },
+  hibernateWorkspace: (wsId) => { const ws = WS.find((x) => x.id === wsId); return ws ? hibernateWorkspace(ws) : Promise.resolve([]); },
+  wakeWorkspace: (wsId) => { const ws = WS.find((x) => x.id === wsId); return ws ? wakeWorkspace(ws) : Promise.resolve([]); },
+  hibernateAfter: (ms) => hibernateAfter(ms),
+  term: (id) => { const r = WIN.get(id); return (r && r.term) || null; },
+  page: (id) => { const r = WIN.get(id); return (r && r.page) || null; },
+  /* The first-run workspaces as seed() makes them (fresh session ids each call), without opening any of them. */
+  seed: () => JSON.parse(JSON.stringify(seed())),
+  /* Runs a native menu action as main would send it ('new-agent', 'next-ws', ...); false if there is no such action. */
+  menu: (action) => { const f = MENU[action]; if (f) f(); return !!f; },
+  /* Ask (ask.js, goto.js): ask(question) as Enter would; goTo(where, x) as a source's click does */
+  ask: (question) => window.FlowAsk.ask(question).then((t) => !!t),
+  askState: () => window.FlowAsk.state(),
+  askTimes: () => window.FlowAsk.times(),
+  goTo: (where, x) => window.FlowGoTo.goTo(where, x),
+};
+
+/* A workspace's menu (wsbg.js), from its pill or its row in the left sidebar: background, folder, where its agents
+   start, then o.more (the sidebar's rows: arrange, new workspace inside, pop out), hibernate and wake, rename (o.rename,
+   else the pill's), o.archive, delete (o.remove, else closing it, which puts it in the trash). */
+function wsMenu(e, ws, o = {}) {
+  if (!window.FlowWsMenu) return;
+  const s = SEC.get(ws.id);
+  window.FlowWsMenu.open(e, {
+    el: s ? s.sec : null, bg: ws.bg,
+    onBg: (css) => { ws.bg = css; if (s) s.sec.style.background = css; save(); renderSidebar(); },
+    ...window.FlowTeams.runsOnMenu(ws, () => pickFolder(ws)),
+    more: o.more || [],
+    ...(sleepers(ws).length ? { onHibernate: () => hibernateWorkspaceByHand(ws) } : {}),
+    ...([...ws.windows, ...ws.closed].some((w) => w.hibernated) ? { onWake: () => wakeWorkspace(ws) } : {}),
+    onRename: o.rename || (() => renamePill(ws)),
+    ...(o.archive ? { onArchive: o.archive } : {}),
+    ...(parentOf(ws) || TOPS.filter(listed).length > 1 ? { onDelete: o.remove || (() => closeWorkspace(ws)) } : {}),
+  });
+}
+/* The keys to the board: the front window of the space on screen, else nobody in the sidebar. */
+function toBoard() {
+  const f = frontWin();
+  if (f) { keysTo(f.ws, f.w); return; }
+  const a = document.activeElement;
+  if (a && sb.contains(a)) a.blur();
+}
+/* What src/sidebar.js needs from the model and the window actions (FlowSidebar.mount). */
+function sidebarHooks() {
+  return {
+    get WS() { return WS; }, get cur() { return cur; }, get ui() { return ui; }, get dragging() { return dragging; }, get renaming() { return renaming; },
+    WIN, SOLO, els: { sb, sblist, q, spacesEl, viewport },
+    esc, hostOf, prettyTitle, tilde, newId, ago, termTitle, isTerm, noteById, findWin, locate,
+    save, go, toast, closeWorkspace, focusWin, openNote, openPageWin, closeWin, addWindow, reopen, endAgent, popOut,
+    moveWindow, frontWin, freeSpot: (ws, w, h) => openSpot(ws, 'term', null), renameInline, renameAgent, showMenu, agentItems, forkSession, copyResume,
+    copyText, openSessionIds, setDragSession: (id) => { dragSession = id; },
+    members: (w) => (window.FlowTeams ? window.FlowTeams.members(w) : []), paneName: (p) => window.FlowTeams.paneName(p),
+    // the tree (runs/h-tree-api.md)
+    tops, parentOf, childrenOf, topOf, depthOf, family, listed, goNode, addChild, moveNode, renameNode, pathOf,
+    // what a swipe over the right sidebar steps through: the tree on screen, depth first (Shift + four fingers' order)
+    subsOf: (ws) => (SOLO ? shown().filter(listed) : family(ws)),
+    // the left sidebar (h-left): a workspace row's menu and arrange choices, the keys to the board, agent states
+    wsMenu, arrangeItems: (ws) => (arranger ? arranger.spaceItems(ws, null) : []), toBoard, agentState,
+    typeTo: (w, text) => { const r = WIN.get(w.id); if (!r || !r.term || !r.term.type) return false; r.term.type(text); return true; },
+    popped: (ws) => popped.has(ws.id),
+    view: (ws) => nav.visible(ws), size: () => ({ vw: VW, vh: VH }),
+    shownWindows: (ws) => ws.windows.filter((w) => !nav.away(ws, w)).map((w) => ({ w, g: geo(w) })),
+  };
+}
+/* What src/trash.js needs (FlowTrash.init): the tree, the board, and the ways a workspace leaves and comes back. */
+function trashHooks() {
+  const T = () => window.FlowTrash;
+  return {
+    get ui() { return ui; }, SOLO,
+    tops: () => TOPS,
+    parentOf: (ws) => parentOf(ws),
+    byId: (id) => WS.find((ws) => ws.id === id) || null,
+    alive: (ws) => WS.includes(ws),
+    current: () => (SOLO ? null : WS[cur] || null),
+    ids: () => WS.map((ws) => ws.id),
+    show: (ws) => { const i = WS.indexOf(ws); if (i >= 0 && i !== cur) go(i); },
+    take: (ws) => detachWorkspace(ws, false),
+    put: (ws, place, show) => attachWorkspace(ws, place, show),
+    changed: () => { relist(); jumpTo(cur); renderNav(); renderSidebar(); syncVisible(); save(); },
+    /* a hibernate or wake on its way settles first */
+    settle: async (ws) => {
+      const ids = new Set(T().windowsIn(ws).map(({ w }) => w.id));
+      await Promise.all([...sleeping, ...wakings].filter(([id]) => ids.has(id)).map(([, p]) => p));
+    },
+    /* no teammate window is added or taken meanwhile (teams.js); returns the unlock */
+    lock: async (ws) => {
+      const teams = window.FlowTeams, locked = [];
+      for (const n of T().nodes([ws])) if (await teams.beginClose(n)) locked.push(n);
+      return () => locked.forEach((n) => teams.endClose(n));
+    },
+    closePopouts: async (ws) => (await Promise.all(T().nodes([ws]).map((n) => closeWorkspacePopouts(n)))).flat(),
+    reopenPopouts: (ws, list) => reopenWorkspacePopouts(ws, list),
+    flushPages: async (ws) => { for (const n of T().nodes([ws])) await flushPages(n); },
+    flush: () => flushNow(),
+    save, toast,
+    untoast: () => { clearTimeout(toastTimer); toastEl.classList.remove('on'); },
+    sleepable: (w) => sleepable(w) && !w.hibernated && !w.awake,
+    hibernate: (ws, w) => hibernateWin(ws, w, true),
+    end: endForGood,
+    forget: (w) => flow.term.forget(w.id).catch((err) => console.error(`could not drop the hibernation record of ${w.id}`, err)),
+    restoreKilled,
+    title: (w) => termTitle(w),
+    live: () => flow.term.list().then((list) => list.map((t) => t.id)),
+  };
+}
+async function init() {
+  if (!flow) {
+    document.body.innerHTML = '<p style="padding:30px;color:#8d8d93">flow could not reach its backend (the preload script did not load).</p>';
+    console.error('window.flow is missing: the preload script did not load');
+    return;
+  }
+  window.FlowNotes.mount({
+    locate, win: (id) => WIN.get(id), findWin, noteById, save, scheduleSidebar, renderSidebar, focusWin, addWindow, newId,
+    // a note or page window comes back where it was, or where nothing is when that place is taken; nothing makes way
+    freeSpot: (ws, w, h, sid) => openSpot(ws, w >= 46 ? 'page' : 'note', sid),
+    removeWindow, updateNoteTitle, fitSoon, workspaces: () => WS,
+    openLink: (id, url) => openLink(id, url),
+    page: (id) => { const r = WIN.get(id); return (r && r.page) || null; },
+    renderTitle, toast,
+    renamed: () => { WS.forEach((ws) => ws.windows.forEach((w) => { if (w.type !== 'page') return; renderTitle(ws, w); const r = WIN.get(w.id); if (r && r.page && r.page.namesChanged) r.page.namesChanged(); })); renderSidebar(); },
+  });
+  if (window.FlowSidebar) window.FlowSidebar.mount(sidebarHooks());
+  else console.error('sidebar.js did not load, so the sidebar cannot draw');
+  if (window.FlowGoTo && window.FlowAsk) {
+    window.FlowGoTo.mount({
+      get WS() { return WS; }, get cur() { return cur; }, SOLO, go, focusWin, locate, locateAny, showSpace, zoneById, toast,
+      reopen, wakeWin, title: winTitle,
+      term: (id) => { const r = WIN.get(id); return (r && r.term) || null; },
+      page: (id) => { const r = WIN.get(id); return (r && r.page) || null; },
+    });
+    // an edit still waiting for its save (a note typed in a moment ago) is saved before Ask searches, so the index has it
+    window.FlowAsk.mount({ get WS() { return WS; }, get cur() { return cur; }, q, tilde, ago, noteWith, flushPending: () => (saveTimer ? flushNow() : null) });
+  } else {
+    console.error('ask.js or goto.js did not load, so ⌘K cannot ask');
+  }
+  if (window.FlowFiles) {
+    window.FlowFiles.mount({
+      get WS() { return WS; }, get cur() { return cur; }, els: { sb, sblist, q }, save, renderSidebar, toast, expand, tilde,
+      openUrl: (ws, url, at) => window.FlowSidebar.openUrl(ws, url, at),
+    });
+  } else {
+    console.error('files.js did not load, so the sidebar shows no files');
+  }
+  const saved = await flow.loadState();
+  stateBase = saved && typeof saved === 'object' ? JSON.parse(JSON.stringify(saved)) : null;
+  let restored = false;
+  // main has made an older state the tree already (store.js, src/tree.js migrate), keeping the file as it was beside it
+  if (saved && saved.v === 12 && Array.isArray(saved.ws) && saved.ws.length) {
+    TOPS = saved.ws;
+    ui = Object.assign(ui, saved.ui || {});
+    restored = true;
+  } else {
+    if (saved) console.error(`the saved state is version ${saved.v}, not 12; starting from the first-run workspaces`);
+    TOPS = seed();
+  }
+  relist();
+  // the trash (src/trash.js); a workspace version 11 kept for its silent undo becomes an entry in it
+  const bin = window.FlowTrash.clean(saved && saved.trash);
+  const binned = !SOLO && window.FlowTrash.fromUndos(ui, bin, TOPS, Date.now());
+  if (!Array.isArray(ui.workspaceUndos)) ui.workspaceUndos = [];
+  window.FlowTrash.init(trashHooks(), bin);
+  window.FlowTrash.mount($('sbtrash'));
+  if (binned) save();
+  if (window.FlowSidebar && WS.map(window.FlowSidebar.migrate).some(Boolean)) save();
+  if (window.FlowNotes.load(saved && saved.pages)) save();
+  if (SOLO && idx(SOLO) < 0) { document.body.innerHTML = '<p style="padding:30px;color:#8d8d93">that workspace no longer exists.</p>'; resolveReady(); return; }
+  if (innerWidth < 900) setSbHidden(true);
+  window.FlowShell.left.mount({
+    sb, list: sblist, ui: () => ui, save,
+    pinned: () => !sbHidden(), setPinned: (v) => { setSbHidden(!v); save(); },
+    stepTop: (dir) => window.FlowSidebar.stepTop(dir),
+    keepOut: () => !!(dragging || (renaming && sb.contains(renaming.el)) || (ctxEl && ctxEl.isConnected) || document.querySelector('.wsm')),
+    toBoard,
+  });
+  window.addEventListener('shell:left', (e) => { if (e.detail.shown) pollTitles(); renderSidebar(); });
+  measure();
+  nav = window.FlowNav.mount({
+    viewport, edgeL, edgeR,
+    solo: SOLO ? 'ws' : '',
+    current: () => WS[cur],
+    workspaces: () => WS,
+    path: (ws) => pathOf(ws),
+    title: (ws, w) => winTitle(ws, w),
+    track: () => track,
+    beside: (kind, ws, dir) => besideOf(kind, ws, dir),
+    place: (ws, dir) => placeBeside(ws, dir),
+    stripAt: (ws) => stripAt(ws),
+    goWs: (to, o) => goWs(to, o),
+    canvas: (ws) => canvasOf(ws),
+    geo: (w) => geo(w),
+    size: () => ({ vw: VW, vh: VH }),
+    busy: (on) => setDragging(on),
+    changed: () => { renderSidebar(); save(); groupsSoon(); },
+    unused: (ws, w) => window.FlowNotes.unused(ws, w),
+    toast: (msg, ms, action) => toast(msg, ms, action),
+    removeWindow: (ws, w) => removeWindow(ws, w),
+    addWindow: (ws, w) => addWindow(ws, w),
+    closeWorkspace,
+    detachWorkspace,
+    attachWorkspace,
+    // a page live here goes to its pop-out: a save drops it from this window's pages, or this window's last claim on
+    // it stands and the store keeps this window's old tabs over the pop-out's
+    release: (w) => { const r = WIN.get(w.id); if (!r) return; const live = livePage(r); disposeBody(r); if (live) save(); },
+    refresh: (ws) => { ws.windows.forEach((w) => ensureBody(ws, w)); layout(ws); syncVisible(); },
+    moveWindows,
+  });
+  // After FlowNav.mount, which converts pans saved in px: no view copied here, or written back by snapshot(), is in px.
+  if (SOLO) {
+    // every workspace this pop-out shows keeps the main window's view; it opens on its own at the view it last had there
+    shown().forEach((ws) => soloBase.set(ws.id, FlowNav.viewOf(ws)));
+    const ws = WS[idx(SOLO)];
+    soloSeen.add(ws.id);
+    if (ws.popView) Object.assign(ws, FlowNav.viewOf(ws.popView));
+  }
+  await nav.ready;
+  if (window.FlowGroups) {
+    groups = window.FlowGroups.mount({
+      current: () => WS[cur], nav, canvas: canvasOf, geo,
+      size: () => ({ vw: VW, vh: VH }), elOf, apply: (w) => apply(w, w), newId, busy: (on) => setDragging(on),
+      windows: (ws) => ws.windows.filter((w) => !nav.away(ws, w)),
+      front: () => { const f = frontWin(); return f ? f.w : null; }, editing: (el) => isEditingTarget(el),
+      settle: (ws) => { keepSpaceOrigin(ws); sizeCanvas(ws); }, changed: () => { renderSidebar(); save(); }, snap: boardSnap, board,
+      fills: (ws, b) => { const v = nav.visible(ws); return !!b && b.x >= v.x - 0.5 && b.x + b.w <= v.x + v.w + 0.5 && b.y >= v.y - 0.5 && b.y + b.h <= v.y + v.h + 0.5 && (Math.abs(v.w - b.w) < 0.12 * v.w || Math.abs(v.h - b.h) < 0.12 * v.h || v.z >= 0.999); },
+      frame: (ws, b) => { if (nav.frameTo) nav.frameTo(ws, b); },
+    });
+  } else {
+    console.error('groups.js did not load, so windows cannot be grouped');
+  }
+  if (nav.recover(WS)) save();
+  if (!restored) fitStartingLayout();
+  cur = SOLO ? idx(SOLO) : Math.max(0, idx(ui.at));
+  orderSections();
+  z = Math.max(z, ...WS.flatMap((ws) => ws.windows.map((w) => w.z || 0)));
+  buildAll();
+  jumpTo(cur);
+  // the keys go back to the terminal that had them: the front window of the workspace on screen
+  const top = WS[cur] && WS[cur].windows.find((w) => elOf(w) && elOf(w).classList.contains('front'));
+  if (top && WIN.get(top.id) && WIN.get(top.id).term) WIN.get(top.id).term.focus();
+  renderNav();
+  renderSidebar();
+  edges();
+  if (window.FlowDock) window.FlowDock.attach($('dock'));
+  if (window.FlowArranger) {
+    const onScreen = (ws, sid) => ws === WS[cur] && (sid || null) === curSpace(ws);
+    arranger = window.FlowArranger.attach({
+      current: () => { const ws = WS[cur]; return ws ? { ws, sid: curSpace(ws) } : null; },
+      windows: (ws, sid) => ws.windows.filter((w) => (w.zone || null) === (sid || null) && !nav.away(ws, w)),
+      front: (ws, sid) => {
+        const f = onScreen(ws, sid) && frontWin();
+        if (f) return f.w;
+        return ws.windows.filter((w) => (w.zone || null) === (sid || null)).reduce((a, b) => (!a || (b.z || 0) > (a.z || 0) ? b : a), null);
+      },
+      size: () => ({ vw: VW, vh: VH }),
+      visible: (ws, sid) => nav.visible(ws, sid || null),
+      onScreen,
+      holder: (ws, sid) => (sid ? zoneById(ws, sid) || null : ws),
+      board: (fn) => board(fn),
+      undo: () => boardStep(true, 'key'),
+      layout: (ws) => layout(ws),
+      setView: (ws, sid, v, animate) => {
+        if (onScreen(ws, sid)) { nav.glide(ws, v, animate); return; }
+        const zn = sid && zoneById(ws, sid);
+        if ((sid || null) === curSpace(ws)) Object.assign(ws, v);
+        else if (zn) Object.assign(zn, v);
+        else Object.assign(ws, { mainPan: v.pan, mainPanY: v.panY, mainZoom: v.zoom });
+      },
+      elOf: (w) => elOf(w),
+      canvas: (ws) => canvasOf(ws),
+      viewport: () => viewport,
+      save: () => save(),
+      fit: () => fitSoon(),
+      toast: (msg, ms) => toast(msg, ms),
+      groupOf: (ws, id) => (ws.groups || []).find((x) => x.ids.includes(id)) || null,
+      selected: () => (groups ? groups.selected() : []),
+      title: (ws, w) => winTitle(ws, w),
+      oscTitle: (w) => { const r = WIN.get(w.id); return (r && r.osc) || w.osc || ''; },
+      sessionAt: (sid) => { if (!SESS) { loadSessions(); return 0; } const s = SESS.find((x) => x.id === sid); return s ? (typeof s.lastAt === 'number' ? s.lastAt : Date.parse(s.lastAt) || 0) : 0; },
+    });
+    // the dock's ▦ opens the arrange picker, as ⌃⌘A does; its other buttons make things (the dock's own click handler,
+    // which this one keeps from seeing it)
+    $('dock').addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-k="arrange"]');
+      if (!b || dragging || dockCarried) return;
+      e.stopImmediatePropagation();
+      arranger.open();
+    }, true);
+  } else {
+    console.error('arranger.js did not load, so no space can be arranged');
+  }
+  if (window.FlowAgents) {
+    window.FlowAgents.mount({
+      workspaces: () => WS, wsById: (id) => WS.find((ws) => ws.id === id) || null, current: () => WS[cur] || null,
+      goWs: (ws) => { const i = WS.indexOf(ws); if (i >= 0 && i !== cur && !SOLO) go(i); },
+      save, toast, newId, uuid, expand, termRequest, wakeCall, hibernateWin, hibernateDelay, focusWin, openNote,
+      openPage: (ws, url) => openPageWin(ws, url),
+      // the right panel (src/shell/right.js) shows the workspace on screen
+      panelShows: (ws) => document.body.classList.contains('shell-right') && WS[cur] === ws,
+    });
+  } else {
+    console.error('space/agents.js did not load, so the workspaces have no agent');
+  }
+  if (window.FlowBeside) {
+    besideKeys = window.FlowBeside.attach({
+      viewport,
+      front: () => { const f = frontWin(); const el = f && elOf(f.w); return el ? { ...f, el } : null; },
+      canOpen: (w) => w.type === 'page' || w.type === 'note' || (w.type === 'term' && (w.cmd === 'claude' || w.cmd === 'shell')),
+      zoom: (ws) => nav.zoom(ws),
+      toScreen: (ws, r) => { const v = nav.visible(ws), k = v.z; return { left: ((r.x - v.x) / 100) * VW * k, top: ((r.y - v.y) / 100) * VH * k, width: (r.w / 100) * VW * k, height: (r.h / 100) * VH * k }; },
+      beside: (ws, w, side, split, dry) => nav.beside(ws, w, side, split, dry),
+      open: (ws, w, side, split) => openBeside(ws, w, side, split),
+      busy: (on) => setDragging(on),
+      isBusy: () => document.body.classList.contains('busy'),
+      avoid: () => [$('dock'), document.querySelector('.ov')].filter(Boolean).map((e) => e.getBoundingClientRect()),
+    });
+  }
+  if (window.FlowOverview) {
+    window.FlowOverview.mount({
+      stage: $('stage'), dock: $('dock'), nav, geo, canvas: canvasOf, size: () => ({ vw: VW, vh: VH }),
+      current: () => WS[cur], windows: (ws) => ws.windows.filter((w) => !nav.away(ws, w)),
+      go: (ws, w) => focusWin(ws, w), busy: (on) => setDragging(on), changed: () => { renderSidebar(); save(); },
+    });
+  } else {
+    console.error('overview.js did not load, so the bottom right shows no overview');
+  }
+  if (window.FlowTeams) {
+    window.FlowTeams.mount({
+      get WS() { return WS; }, get cur() { return cur; }, get VW() { return VW; }, get VH() { return VH; },
+      locate, save, toast, addWindow, removeWindow, apply, sizeCanvas, focusWin, bringFront, besideSpot, toSpace: (ws, x, y) => nav.toSpace(ws, x, y), bottom: () => nav.bottom(),
+      geo, elOf, termTitle, splitTitle, renderTitle, onTermTitle, scheduleSidebar, renderSidebar, remoteOpts, newId,
+      tilde, setDragging, edgePan: (ws, x, y, moved) => x == null ? stopEdgePan(ws) : feedEdgePan(ws, x, y, moved), keepSpaceOrigin, rectHas, WIN, els: { viewport },
+    });
+  } else {
+    console.error('teams.js did not load, so teammates stay as panes of their team');
+  }
+  if (window.FlowCtl) {
+    window.FlowCtl.mount({
+      get WS() { return WS; }, get cur() { return cur; }, SOLO, WIN, nav, size: () => ({ vw: VW, vh: VH }),
+      // the tree: a space is a workspace node (runs/h-tree-api.md), so a zone id is a node id and each node has one space
+      zoneById: (ws, id) => { const n = id ? WS[idx(id)] : null; return n && n !== ws ? { id: n.id, name: n.name, parent: (parentOf(n) || {}).id || null } : null; },
+      curSpace: () => null, spaceOrder: (ws) => [null, ...family(ws).filter((n) => n !== ws).map((n) => n.id)],
+      findWin, locateAny, noteById, winTitle, tilde, canFork, elsewhere: (id) => elsewhere.get(id) || null,
+      board, boardStep, boardUndo, boardTop: () => boardPast[boardPast.length - 1] || null, boardSteps: () => boardPast.slice(), save, layout, sizeCanvas, keepSpaceOrigin, fitSoon, edges,
+      resizeTo, freeSpot: (ws, w, h) => arranger.spawnCenter(ws, null, 'note', { w, h }), go, focusWin,
+      showSpace: (ws, id) => { const n = id ? WS[idx(id)] : topOf(ws); if (n) goNode(n); }, bringFront, renderNav, renderSidebar, renderTitle, updateNoteTitle, fillEditors,
+      spawnIn: (ws, kind, zone, rect, extra) => spawnNow(kind, null, ws, { zone, rect, extra }),
+      openPageWin, closeWin, reopen, moveWindow, forkNow, hibernateWin, wakeWin,
+      moveToSpace: (ws, w, id) => { const n = id ? WS[idx(id)] : topOf(ws); if (n && n !== ws) moveWindow(ws, w, n); },
+      addZone: (ws) => addChild(ws, false),
+    });
+  } else {
+    console.error('space/ctl.js did not load, so the workspace agent cannot see or change the board');
+  }
+
+  spacesEl.addEventListener('click', (e) => {
+    if (renaming && renaming.el.contains(e.target)) return;
+    const close = e.target.closest('[data-close-ws]');
+    if (close) {
+      e.preventDefault();
+      e.stopPropagation();
+      const ws = pillWs(close);
+      if (ws) closeWorkspace(ws);
+      return;
+    }
+    if (e.target.closest('#addws')) { newWorkspace(); return; }
+    if (e.detail > 1 && e.timeStamp - szxAt < 500) return;
+    // › on another workspace's pill: it opens on its top again next time
+    const szx = e.target.closest('[data-szx]');
+    if (szx) { e.stopPropagation(); szxAt = e.timeStamp; const ws = pillWs(szx); if (ws) { delete ws.at; renderNav(); save(); } return; }
+    const pop = e.target.closest('[data-pop]');
+    if (pop) { e.stopPropagation(); const ws = pillWs(pop); if (ws) popOut(ws.id); return; }
+    // the pill of the tree on screen goes to its top; another pill to that workspace, where it was last
+    const ws = pillWs(e.target);
+    if (ws) { if (topOf(WS[cur]) === ws) { if (WS[cur] !== ws && !e.target.closest('.sz')) goNode(ws); } else goNode(landing(ws)); }
+  });
+  spacesEl.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('[data-close-ws]')) { e.preventDefault(); e.stopPropagation(); return; }
+    navPressed = true;
+  }, true);
+  const navRelease = () => {
+    if (!navPressed) return;
+    navPressed = false;
+    if (navHeld) { navHeld = false; setTimeout(renderNav, 0); }
+  };
+  document.addEventListener('pointerup', navRelease, true);
+  document.addEventListener('pointercancel', navRelease, true);
+  document.addEventListener('pointermove', (e) => { if (navPressed && !e.buttons) navRelease(); }, true);
+  window.addEventListener('blur', navRelease);
+  /* Right-click a workspace's name: its background (preset gradients, previewed as you point), folder, rename. */
+  spacesEl.addEventListener('contextmenu', (e) => {
+    const ws = pillWs(e.target);
+    if (ws) wsMenu(e, ws, { archive: () => window.FlowTrash.archive(ws) });
+  });
+  spacesEl.addEventListener('dblclick', (e) => {
+    if (e.target.closest('[data-pop]') || e.timeStamp - szxAt < 500) return;
+    const ws = pillWs(e.target);
+    if (!ws) return;
+    const sz = e.target.closest('.sz');
+    if (sz) { const sub = topOf(WS[cur]) === ws ? WS[cur] : landing(ws); if (sub !== ws) renameNode(sub, sz); }
+    else renamePill(ws);
+  });
+  spacesEl.addEventListener('dragstart', (e) => {
+    const t = e.target.closest('.sp');
+    if (!t) return;
+    e.dataTransfer.setData('text/plain', 'workspace:' + t.dataset.i);
+    e.dataTransfer.effectAllowed = 'move';
+  });
+  spacesEl.addEventListener('dragend', (e) => {
+    const t = e.target.closest('.sp');
+    if (!t) return;
+    const outside = e.screenX < window.screenX || e.screenX > window.screenX + window.outerWidth || e.screenY < window.screenY || e.screenY > window.screenY + window.outerHeight;
+    const ws = outside && pillWs(t);
+    if (ws) popOut(ws.id);
+  });
+  $('dock').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b && !dragging && !dockCarried) spawn(b.dataset.k); });
+  $('dock').addEventListener('pointerdown', (e) => { const b = e.target.closest('button'); if (b) carryFromDock(e, b); });
+
+  q.addEventListener('focus', () => loadSessions());
+  q.addEventListener('blur', () => window.FlowShell.left.release('search'));
+  $('sbpin').addEventListener('click', () => toggleSidebar());
+  $('sbnew').addEventListener('click', () => newWorkspace());
+
+  viewport.addEventListener('contextmenu', desktopCtx);
+  document.addEventListener('wheel', backPageWheel, { capture: true, passive: false });
+  window.addEventListener('keydown', boardKey, true);
+  // typing anywhere in this window is newer than the board's last step: ⌘Z is the text's then
+  document.addEventListener('beforeinput', (e) => { if (e.inputType !== 'historyUndo' && e.inputType !== 'historyRedo') editAt = performance.now(); }, true);
+  document.addEventListener('keydown', (e) => { if (!e.metaKey && !e.ctrlKey && e.target.closest && e.target.closest('.xterm') && (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Enter')) editAt = performance.now(); }, true);
+  document.addEventListener('keydown', (e) => {
+    if (e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') { e.preventDefault(); openSearch(); return; }
+    if (e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z' && !isEditingTarget(e.target)) {
+      if (spaceUndoFirst()) { e.preventDefault(); e.stopPropagation(); undoSpace(); }
+      else if (workspaceUndoReady()) { e.preventDefault(); e.stopPropagation(); undoWorkspaceClose(); }
+      return;
+    }
+    if (e.key === 'Escape') { if (e.target === q) { q.value = ''; renderSidebar(); q.blur(); } return; }
+    if (isEditingTarget(e.target)) return;
+    if (e.key === '/') { e.preventDefault(); openSearch(); return; }
+    if ((e.ctrlKey || e.altKey) && !e.metaKey && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
+      e.preventDefault();
+      step(e.key === 'ArrowRight' ? 1 : -1);
+    }
+  });
+
+  let nativeDrag = false, nativeEdgeWs = null;
+  const stopNativeEdge = () => {
+    stopEdgePan(nativeEdgeWs);
+    nativeEdgeWs = null;
+    if (nativeDrag) { nativeDrag = false; setDragging(false); }
+  };
+  const moveNativeEdge = (e) => {
+    if (!nativeDrag) return;
+    const ws = WS[cur];
+    if (nativeEdgeWs && nativeEdgeWs !== ws) stopEdgePan(nativeEdgeWs);
+    nativeEdgeWs = ws;
+    feedEdgePan(ws, e.clientX, e.clientY);
+  };
+  const endNativeDrag = () => {
+    stopNativeEdge();
+    if (window.FlowSidebar && window.FlowSidebar.nativeDragEnd) window.FlowSidebar.nativeDragEnd();
+  };
+  document.addEventListener('dragstart', (e) => {
+    if (dragging) { e.preventDefault(); return; }
+    nativeDrag = true;
+    setDragging(true);
+  }, true);
+  document.addEventListener('drag', moveNativeEdge, true);
+  document.addEventListener('dragover', moveNativeEdge, true);
+  document.addEventListener('dragleave', (e) => {
+    if (!nativeDrag || e.relatedTarget) return;
+    const r = viewport.getBoundingClientRect();
+    if (e.clientX <= r.left || e.clientX >= r.right || e.clientY <= r.top || e.clientY >= r.bottom) stopEdgePan(nativeEdgeWs);
+  }, true);
+  document.addEventListener('dragend', endNativeDrag, true);
+  document.addEventListener('drop', () => setTimeout(endNativeDrag, 0), true);
+  window.addEventListener('blur', endNativeDrag);
+
+  const carriedFile = () => window.FlowFiles && window.FlowFiles.dragging && window.FlowFiles.dragging();
+  viewport.addEventListener('dragover', (e) => {
+    const file = carriedFile();
+    if (!dragSession && !file) return;
+    const ws = WS[cur];
+    if (!ws) return;
+    /* A window body owns its file drop (a terminal copies across machines; a note takes the path as text). */
+    if (file && e.target.closest && e.target.closest('.win')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+    viewport.classList.add('drop');
+  }, true);
+  viewport.addEventListener('dragleave', (e) => { if (!viewport.contains(e.relatedTarget)) viewport.classList.remove('drop'); });
+  viewport.addEventListener('drop', (e) => {
+    const file = carriedFile();
+    if (!dragSession && !file) return;
+    if (file && e.target.closest && e.target.closest('.win')) { stopNativeEdge(); return; }
+    e.preventDefault();
+    e.stopPropagation();
+    const ws = WS[cur];
+    stopNativeEdge();
+    viewport.classList.remove('drop');
+    /* The world point is taken after the last edge-pan frame. Opening a file is async, so pass that point through. */
+    const hand = nav.toSpace(ws, e.clientX, e.clientY);
+    if (file) {
+      window.FlowFiles.dropOnBoard(ws, { world: true, hand });
+      return;
+    }
+    const sid = dragSession;
+    dragSession = null;
+    focusWin(ws, openSession(sid, { x: Math.max(0, hand.x - 12), y: Math.max(FlowNav.TOP, hand.y - 4), hand }));
+  }, true);
+  /* A file dropped anywhere but a terminal must never replace the app with that file. */
+  document.addEventListener('dragover', (e) => { if (!e.defaultPrevented) { e.preventDefault(); e.dataTransfer.dropEffect = 'none'; } });
+  document.addEventListener('drop', (e) => e.preventDefault());
+  /* A file dragged in from outside drops on any page in view, in front or not, as on the Mac: while the drag is over
+     this window, the shield that keeps a first click out of a page behind steps aside (app.css body.filedrag). It ends
+     when the drag leaves the window, drops here, after a drop into a page or the drag leaving one (fileDragDone), or at
+     the first move after a drop into a page. */
+  const fileDrag = (on) => { clearTimeout(fileDragTimer); document.body.classList.toggle('filedrag', on); };
+  document.addEventListener('dragenter', (e) => { if (e.dataTransfer && e.dataTransfer.types.includes('Files')) fileDrag(true); }, true);
+  document.addEventListener('dragover', () => clearTimeout(fileDragTimer), true);
+  document.addEventListener('dragleave', (e) => { if (!e.relatedTarget && (e.clientX <= 0 || e.clientY <= 0 || e.clientX >= innerWidth || e.clientY >= innerHeight)) fileDrag(false); }, true);
+  document.addEventListener('drop', () => fileDrag(false), true);
+  document.addEventListener('pointermove', () => { if (document.body.classList.contains('filedrag')) fileDrag(false); }, true);
+
+  flow.onStateChanged((s) => applyRemote(s));
+  flow.onFlushPages(() => flushPages());
+  // a page's download belongs to the page's workspace from its start, so it lands there however its tab or window ends
+  flow.onDownloadStarted(({ id, guestId }) => {
+    const hit = [...WIN.entries()].find(([, r]) => r.page && r.page.guests().includes(guestId));
+    const L = hit && locate(hit[0]);
+    if (L) flow.downloadIn(id, L.ws.id);
+  });
+  flow.onDownloadDone((d) => {
+    const ws = WS.find((x) => x.id === d.wsId);
+    if (ws && window.FlowFiles) window.FlowFiles.downloaded(ws, d);
+  });
+  // a crash or a power cut skips the flush: the main window keeps the shells' folders a minute fresh
+  if (!SOLO) setInterval(() => keepShellFolders().then((moved) => { if (moved) save(); }, (err) => console.error('could not read where the shells are', err)), 60000);
+  if (!SOLO) setInterval(() => keepLiveSessions(null, true).then((changed) => { if (changed) save(); }, (err) => console.error('could not read the conversations in the terminals', err)), 20000);
+  if (!SOLO) {
+    if (flow.popouts && flow.onPopouts) {
+      const takePops = (list) => {
+        popped = new Set((Array.isArray(list) ? list : []).map((p) => p && p.ws).filter(Boolean));
+        markScreen();
+        renderSidebar();
+      };
+      flow.popouts().then(takePops, (err) => console.error('could not read which workspaces are in pop-outs', err));
+      flow.onPopouts(takePops);
+    }
+    // every workspace not on screen counts as left now (markScreen in syncVisible)
+    scheduleHibernate();
+  }
+  flow.onUnsavedPages(onUnsavedPages);
+  if (flow.term.onHeld) {
+    flow.term.onHeld(onHeld);
+    flow.term.held().then((list) => list.forEach((x) => onHeld(x.id, x.holder, { sessionId: x.sessionId })),
+      (err) => console.error('could not read which conversations are live elsewhere', err));
+  }
+  flow.onMenu((action) => {
+    if (window.FlowShell && (window.FlowShell.takers || []).some((f) => f(action))) return;
+    const f = MENU[action];
+    if (f) f(); else console.warn(`unknown menu action: ${action}`);
+  });
+  // the trackpad's touches (macOS, main's touch.js): three fingers move the workspaces under them (MAC_NOTES 25)
+  if (flow.onFingers) flow.onFingers((f) => { fingersAt = performance.now(); if (f && f.tap2) doubleTap(f.tap2); nav.fingers(f); });
+  if (!SOLO && flow.onFullDiskAccess) flow.onFullDiskAccess(fullDiskCard);
+  window.addEventListener('beforeunload', () => { flushNow(); });
+  if (window.FlowShell && window.FlowShell.right) {
+    window.FlowShell.right.mount({
+      get ui() { return ui; }, save, tilde,
+      node: () => WS[cur] || null,
+      path: (ws) => pathOf(ws),
+      step: (dir) => { const to = besideOf('space', WS[cur], dir); return !!to && goNode(to); },
+      attach: (el) => { if (window.FlowSidebar) window.FlowSidebar.attach(el); },
+      render: renderSidebar,
+      dragging: () => !!dragging,
+      focusBoard: () => { const f = frontWin(); if (f) keysTo(f.ws, f.w); else if (document.activeElement) document.activeElement.blur(); },
+    });
+  } else {
+    console.error('shell/right.js did not load, so there is no right sidebar');
+  }
+  if (window.FlowChat && !SOLO) {
+    window.FlowChat.mount({
+      get ui() { return ui; }, save, toast,
+      stage: () => $('stage'),
+      sidebar: () => document.getElementById('rp'),
+      node: () => WS[cur] || null,
+      wsById: (id) => WS.find((ws) => ws.id === id) || null,
+      titleOf: (id) => { const L = locateAny(id); return L ? winTitle(L.ws, L.w) : ''; },
+      focusBoard: () => { const f = frontWin(); if (f) keysTo(f.ws, f.w); else if (document.activeElement) document.activeElement.blur(); },
+    });
+  } else if (!SOLO) {
+    console.error('space/chat.js did not load, so the workspace agent has no chat');
+  }
+
+  new ResizeObserver(() => {
+    track.classList.add('noanim');
+    measure();
+    layoutAll();
+    edges();
+    requestAnimationFrame(() => requestAnimationFrame(() => track.classList.remove('noanim')));
+  }).observe(viewport);
+
+  if (!restored) save();
+  resolveReady();
+}
+
+init().catch((err) => {
+  console.error('flow failed to start', err);
+  // the window's own buttons stay reachable whatever state the sidebar was left in
+  sb.classList.remove('hide');
+  window.dispatchEvent(new CustomEvent('shell:left', { detail: { shown: true } }));
+  toast(`flow failed to start: ${(err && err.message) || err}`, 10000);
+});
+})();
+
