@@ -143,3 +143,148 @@ function render(source, o) {
     let m;
     while ((m = re.exec(raw))) {
       const k = m[1].toLowerCase();
+      if (keep.includes(k) && !(k in got)) got[k] = m[2] ?? m[3] ?? m[4] ?? '';
+    }
+    let s = '';
+    if (got.href != null) { const h = link(unentity(got.href)); if (h) s += ` href="${esc(h)}"`; }
+    if (got.src != null) { const h = image(unentity(got.src)); if (!h) return null; s += ` src="${esc(h)}"`; }
+    if (got.alt != null) s += ` alt="${esc(unentity(got.alt))}"`;
+    for (const k of ['width', 'height']) if (got[k] != null && /^\d{1,5}%?$/.test(got[k].trim())) s += ` ${k}="${got[k].trim()}"`;
+    return s;
+  }
+  const unentity = (s) => s.replace(/&(amp|lt|gt|quot|#39);/g, (_, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" }[e]));
+
+  /* shared: the held parts of the text this is inside (a link's label), restored by that outer call. */
+  function inline(src, shared) {
+    const held = shared || [];
+    const hold = (html) => `\uE000${held.push(html) - 1}\uE001`;
+    let s = src;
+
+    // Code spans first (their content stays as written), then backslash escapes.
+    s = s.replace(/(?<!\\)(`+)([\s\S]*?[^`])\1(?!`)/g, (_, ticks, body) => {
+      let b = body.replace(/\n/g, ' ');
+      if (/^ .* $/.test(b) && b.trim()) b = b.slice(1, -1);
+      return hold(`<code>${esc(b)}</code>`);
+    });
+    s = s.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, (_, c) => hold(esc(c)));
+    // <https://...> autolinks.
+    s = s.replace(/<((?:https?|mailto):[^\s<>]+)>/gi, (_, u) => {
+      const h = link(u);
+      return h ? hold(`<a href="${esc(h)}">${esc(u)}</a>`) : hold(esc(`<${u}>`));
+    });
+    // HTML comments disappear; allowed tags stay, without their other attributes; every other tag is text.
+    s = s.replace(/<!--[\s\S]*?-->/g, '');
+    const open = [];
+    s = s.replace(TAG, (whole, close, name, raw) => {
+      const n = name.toLowerCase();
+      if (!INLINE_TAGS.has(n) && !BLOCK_TAGS.has(n)) return whole;
+      if (close) {
+        const at = open.lastIndexOf(n);
+        if (at < 0) return BLOCK_TAGS.has(n) ? hold(`</${n}>`) : '';
+        const shut = open.splice(at).reverse().map((t) => `</${t}>`).join('');
+        return hold(shut);
+      }
+      const a = attrs(n, raw || '');
+      if (a === null) {
+        const alt = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(raw || '');
+        return alt ? hold(esc(unentity(alt[1] ?? alt[2]))) : '';
+      }
+      if (!VOID.has(n) && !BLOCK_TAGS.has(n)) open.push(n);
+      return hold(`<${n}${a}>`);
+    });
+
+    // Links and images: [text](dest "title"), [text][ref], [ref], ![alt](src).
+    s = links(s, hold, held);
+
+    // Bare web addresses.
+    s = s.replace(/(^|[\s(*_~])((?:https?:\/\/|www\.)[^\s<>\uE000]+?)(?=[.,:;!?'")\]*_~]*(?:[\s\uE000]|$))/g, (_, pre, u) => {
+      const h = link(u.startsWith('www.') ? `https://${u}` : u);
+      return pre + (h ? hold(`<a href="${esc(h)}">${esc(u)}</a>`) : esc(u));
+    });
+
+    s = esc(s);
+    // Emphasis, strong, strikethrough (on escaped text; held parts are opaque).
+    s = s.replace(/\*\*(?=[^\s*])([\s\S]*?[^\s*])\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^\p{L}\p{N}_])__(?=\S)([\s\S]*?\S)__(?![\p{L}\p{N}_])/gu, '$1<strong>$2</strong>');
+    s = s.replace(/(^|[^*])\*(?=[^\s*])([\s\S]*?[^\s*])\*(?!\*)/g, '$1<em>$2</em>');
+    s = s.replace(/(^|[^\p{L}\p{N}_])_(?=\S)([\s\S]*?\S)_(?![\p{L}\p{N}_])/gu, '$1<em>$2</em>');
+    s = s.replace(/~~(?=\S)([\s\S]*?\S)~~/g, '<del>$1</del>');
+    // Hard breaks: two spaces or a backslash at a line's end.
+    s = s.replace(/(?: {2,}|\\)\n/g, '<br>\n');
+    s += open.reverse().map((t) => `</${t}>`).join('');
+    if (shared) return s;
+    // Held parts may hold others (a link's text); restore until none is left.
+    for (let k = 0; k < 8 && s.includes('\uE000'); k++) s = s.replace(/\uE000(\d+)\uE001/g, (_, n) => held[+n]);
+    return s;
+  }
+
+  function links(s, hold, held) {
+    let outS = '';
+    let k = 0;
+    while (k < s.length) {
+      const img = s[k] === '!' && s[k + 1] === '[';
+      if (s[k] !== '[' && !img) { outS += s[k++]; continue; }
+      const open = img ? k + 1 : k;
+      // the matching ]
+      let depth = 0, end = -1;
+      for (let j = open; j < s.length; j++) {
+        if (s[j] === '[') depth++;
+        else if (s[j] === ']' && --depth === 0) { end = j; break; }
+      }
+      if (end < 0) { outS += s[k++]; continue; }
+      const label = s.slice(open + 1, end);
+      let dest = null, title = '', after = end + 1;
+      if (s[end + 1] === '(') {
+        const r = destination(s, end + 2);
+        if (r) { dest = r.href; title = r.title; after = r.end; }
+      }
+      if (dest === null) {
+        let ref = label;
+        if (s[end + 1] === '[') {
+          const close = s.indexOf(']', end + 2);
+          if (close > 0) { const r2 = s.slice(end + 2, close); if (r2.trim()) ref = r2; after = close + 1; }
+        }
+        const d = defs.get(norm(ref.replace(/\uE000\d+\uE001/g, '')));
+        if (d) { dest = d.href; title = d.title; } else after = end + 1;
+      }
+      if (dest === null) { outS += s[k++]; continue; }
+      const t = title ? ` title="${esc(title)}"` : '';
+      if (img) {
+        const src = image(dest);
+        const alt = label.replace(/\uE000\d+\uE001/g, '');
+        outS += src ? hold(`<img src="${esc(src)}" alt="${esc(alt)}"${t}>`) : hold(esc(alt));
+      } else {
+        const href = link(dest);
+        const inner = inline(label, held);
+        outS += href ? hold(`<a href="${esc(href)}"${t}>${inner}</a>`) : hold(inner);
+      }
+      k = after;
+    }
+    return outS;
+  }
+  /* (dest "title") from just after the "(": { href, title, end } or null. */
+  function destination(s, k) {
+    while (s[k] === ' ' || s[k] === '\n') k++;
+    let href = '';
+    if (s[k] === '<') {
+      const close = s.indexOf('>', k);
+      if (close < 0) return null;
+      href = s.slice(k + 1, close);
+      k = close + 1;
+    } else {
+      let depth = 0;
+      while (k < s.length && !/[\s]/.test(s[k])) {
+        if (s[k] === '(') depth++;
+        else if (s[k] === ')') { if (depth === 0) break; depth--; }
+        href += s[k++];
+      }
+    }
+    while (s[k] === ' ' || s[k] === '\n') k++;
+    let title = '';
+    if (s[k] === '"' || s[k] === "'" || s[k] === '(') {
+      const q = s[k] === '(' ? ')' : s[k];
+      const close = s.indexOf(q, k + 1);
+      if (close < 0) return null;
+      title = s.slice(k + 1, close);
+      k = close + 1;
+      while (s[k] === ' ' || s[k] === '\n') k++;
