@@ -116,4 +116,3 @@ function attach(dock) {
 
 window.FlowDock = { attach };
 })();
-
