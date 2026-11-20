@@ -285,3 +285,290 @@ async function pool(items, fn) {
     }
   });
   await Promise.all(workers);
+}
+
+async function build() {
+  await loadListCache();
+  const [history, files] = await Promise.all([readHistory(), listTranscripts()]);
+  const seen = new Set();
+  const byId = new Map();
+  await pool(files, async ({ id, file }) => {
+    seen.add(file);
+    let st;
+    try {
+      st = await fs.promises.stat(file);
+    } catch (e) {
+      if (e.code === 'ENOENT') return; // removed while listing
+      throw e;
+    }
+    let cached = transcripts.get(file);
+    if (!cached || cached.mtimeMs !== st.mtimeMs || cached.size !== st.size) {
+      cached = { mtimeMs: st.mtimeMs, size: st.size, info: await readTranscript(file, st) };
+      transcripts.set(file, cached);
+      listCache.dirty = true;
+    }
+    const prev = byId.get(id);
+    if (!prev || prev.mtimeMs < cached.mtimeMs) byId.set(id, cached);
+  });
+  for (const file of [...transcripts.keys()]) {
+    if (seen.has(file)) continue;
+    transcripts.delete(file);
+    listCache.dirty = true;
+  }
+  if (listCache.dirty) scheduleListCache();
+
+  const out = [];
+  for (const s of history.values()) {
+    const t = byId.get(s.id);
+    const info = t ? t.info : null;
+    out.push({
+      id: s.id,
+      cwd: s.cwd || (info && info.cwd) || '',
+      title: (info && (info.customTitle || info.aiTitle)) || s.title || (info && info.texts[0]) || s.firstPrompt || '',
+      prompts: s.prompts.join('\n'),
+      firstAt: s.firstAt,
+      lastAt: Math.max(s.lastAt, t ? Math.round(t.mtimeMs) : 0),
+      count: s.count,
+      resumable: !!t,
+      agent: (info && info.agent) || '',
+      team: (info && info.team) || '',
+    });
+  }
+  for (const [id, t] of byId) {
+    if (history.has(id)) continue;
+    const info = t.info;
+    const texts = info.texts.length ? info.texts : (info.queued ? [info.queued] : []);
+    const acc = { prompts: [], promptsLen: 0 };
+    for (const x of texts) addPrompt(acc, x);
+    const firstText = texts.find((x) => !x.startsWith('/')) || texts[0] || '';
+    out.push({
+      id,
+      cwd: info.cwd,
+      title: info.customTitle || info.aiTitle || firstText,
+      prompts: acc.prompts.join('\n'),
+      firstAt: info.firstAt || Math.round(t.mtimeMs),
+      lastAt: Math.round(t.mtimeMs),
+      count: texts.length,
+      resumable: true,
+      agent: info.agent,
+      team: info.team,
+    });
+  }
+  out.sort((a, b) => b.lastAt - a.lastAt);
+  return out;
+}
+
+// ---------- the list cache ----------
+
+function listCacheFile() {
+  if (cacheDir) return path.join(cacheDir, 'list.json');
+  if (process.type === 'browser') return path.join(require('electron').app.getPath('userData'), 'session-index', 'list.json');
+  return '';
+}
+
+// Loaded once, before any read of history.jsonl: every build waits for the same load.
+let listCacheLoad = null;
+function loadListCache() {
+  if (!listCacheLoad) listCacheLoad = loadListCacheNow();
+  return listCacheLoad;
+}
+
+async function loadListCacheNow() {
+  const file = listCacheFile();
+  if (!file) return;
+  let c;
+  try {
+    c = JSON.parse(await fs.promises.readFile(file, 'utf8'));
+  } catch (e) {
+    if (e.code !== 'ENOENT') console.warn(`[flow] session list: ignored the cache ${file}: ${e.message}`);
+    return;
+  }
+  if (!c || c.v !== 1 || c.root !== root || !c.hist || !Array.isArray(c.hist.sessions) || !Array.isArray(c.transcripts)) return;
+  if (!hist.file) {
+    Object.assign(hist, { file: c.hist.file, ino: c.hist.ino, mtimeMs: c.hist.mtimeMs, size: c.hist.size, offset: c.hist.offset });
+    hist.map = new Map(c.hist.sessions.map((x) => [x.id, x]));
+  }
+  for (const [f, t] of c.transcripts) if (!transcripts.has(f)) transcripts.set(f, t);
+}
+
+function listCacheDoc() {
+  const h = { file: hist.file, ino: hist.ino, mtimeMs: hist.mtimeMs, size: hist.size, offset: hist.offset, sessions: [...hist.map.values()] };
+  return JSON.stringify({ v: 1, root, hist: h, transcripts: [...transcripts] });
+}
+
+// Written 2 s after a list() that read something new, then at most once a minute, and at quit (stop).
+function scheduleListCache() {
+  if (listCache.timer || !listCacheFile()) return;
+  const wait = listCache.lastWrite ? Math.max(2000, 60000 - (Date.now() - listCache.lastWrite)) : 2000;
+  listCache.timer = setTimeout(() => {
+    listCache.timer = null;
+    writeListCache().catch((e) => console.warn(`[flow] session list: could not save the cache: ${e.message}`));
+  }, wait);
+  listCache.timer.unref();
+}
+
+async function writeListCache() {
+  const file = listCacheFile();
+  if (!file || !listCache.dirty) return;
+  listCache.dirty = false;
+  listCache.lastWrite = Date.now();
+  await fs.promises.mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${listCache.tag}.${++listCache.n}.tmp`;
+  await fs.promises.writeFile(tmp, listCacheDoc());
+  await fs.promises.rename(tmp, file);
+}
+
+/* At quit: the index worker saves what it has (a digest written a moment ago) and closes (stopIndex), and a list cache
+   that is due is written now. */
+function stop() {
+  stopIndex();
+  clearTimeout(listCache.timer);
+  listCache.timer = null;
+  const file = listCacheFile();
+  if (!file || !listCache.dirty) return;
+  listCache.dirty = false;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${listCache.tag}.${++listCache.n}.tmp`;
+  fs.writeFileSync(tmp, listCacheDoc());
+  fs.renameSync(tmp, file);
+}
+
+/* search() marks running sessions from a list at most RUNNING_TTL old: listing processes and Flow's tmux panes on
+   every keystroke costs about a second at a high load, and ⌘K asks running() itself right before it resumes anything. */
+const RUNNING_TTL = 3000;
+let runningMemo = null;   // { at, promise }
+function runningRecent() {
+  if (runningMemo && Date.now() - runningMemo.at < RUNNING_TTL) return runningMemo.promise;
+  runningMemo = { at: Date.now(), promise: runningById() };
+  return runningMemo.promise;
+}
+
+/* Sessions by id with their first running process, for search results. A failure to list processes is logged
+   and leaves the results without a running mark rather than without the results. */
+async function runningById() {
+  const on = new Map();
+  let live;
+  try {
+    live = await running();
+  } catch (e) {
+    console.error(`[flow] could not list running claude sessions: ${e.message}`);
+    return on;
+  }
+  for (const r of live) if (!on.has(r.id)) on.set(r.id, r);
+  return on;
+}
+
+function list() {
+  if (!inflight) inflight = build().finally(() => { inflight = null; });
+  if (!indexTimer && !worker && (cacheDir || process.type === 'browser')) indexTimer = setTimeout(warmIndex, INDEX_DELAY).unref();
+  return inflight;
+}
+
+/* Whether session id has a transcript here, so it can be forked (what list() calls resumable), without building the
+   list: the file list() last saw for it, else one stat in each project folder. */
+async function has(id) {
+  const name = `${id}.jsonl`;
+  if (typeof id !== 'string' || !UUID_FILE.test(name)) return false;
+  const isFile = (file) => fs.promises.stat(file).then((st) => st.isFile(), (e) => {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false;
+    throw e;
+  });
+  for (const file of transcripts.keys()) {
+    if (path.basename(file) === name && (await isFile(file))) return true;
+  }
+  const dir = path.join(root, 'projects');
+  let projects;
+  try {
+    projects = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch (e) {
+    if (e.code === 'ENOENT') return false;
+    throw e;
+  }
+  const found = await Promise.all(projects.filter((d) => d.isDirectory()).map((d) => isFile(path.join(dir, d.name, name))));
+  return found.includes(true);
+}
+
+// ---------- search (B4) ----------
+
+const INDEX_DELAY = 15000;
+let cacheDir = '';
+let worker = null;
+let workerDir = '';
+// One index worker per folder in a process: a second copy of this module (a test loading it fresh inside the running
+// app) would otherwise start its own worker on the same pack and both would write it.
+const openDirs = process.__flowSessionIndexDirs || (process.__flowSessionIndexDirs = new Set());
+let indexTimer = null;
+let nextReq = 0;
+const waiting = new Map();
+
+function setCacheDir(dir) {
+  if (dir && dir !== cacheDir) {
+    cacheDir = dir;
+    stopIndex();
+  }
+}
+
+function indexDir() {
+  if (cacheDir) return cacheDir;
+  if (process.type === 'browser') return path.join(require('electron').app.getPath('userData'), 'session-index');
+  throw new Error('flow sessions: no cache folder for the search index (call setCacheDir)');
+}
+
+/* Flow's state document, which the index reads for workspaces, windows, notes and pages: the store's file by default.
+   source(): { rev, doc }, the store's document now, sent with a question when it changed since the last one. */
+let stateFile = '';
+let stateSource = null;
+function setStateFile(file, source) {
+  stateSource = source || null;
+  if (file && file !== stateFile) {
+    stateFile = file;
+    stopIndex();
+  }
+}
+function stateFileOf() {
+  if (stateFile) return stateFile;
+  if (process.type === 'browser') return path.join(require('electron').app.getPath('userData'), 'flow-state.json');
+  return '';
+}
+
+/* The worker saves, its vector store finishes the model run it may be in (ending the thread in the middle of one
+   aborts this whole process), and only then is the thread ended: main waits for that on shared memory, at most
+   STOP_MS. Used at quit and whenever the index starts over on other folders. */
+const STOP_MS = 5000;
+function stopIndex() {
+  clearTimeout(indexTimer);
+  indexTimer = null;
+  if (worker) {
+    const w = worker;
+    worker = null;
+    const done = new Int32Array(new SharedArrayBuffer(4));
+    w.postMessage({ type: 'close', done });
+    if (Atomics.wait(done, 0, 0, STOP_MS) === 'timed-out') console.warn(`[flow] session index: the worker did not close within ${STOP_MS} ms; ending it`);
+    openDirs.delete(workerDir);
+    workerDir = '';
+    w.terminate();
+  }
+}
+
+function startIndex() {
+  clearTimeout(indexTimer);
+  indexTimer = null;
+  if (worker) return worker;
+  const dir = indexDir();
+  if (openDirs.has(dir)) throw new Error(`the session index in ${dir} is already open in this process (is sessions.js loaded twice?)`);
+  // A young generation of 8 MB and a ceiling on the old one make the worker collect early: the first build of the
+  // index peaked at 409 MB of the process without them and at 258 MB with them (runs/s-index.md), for 10% more CPU.
+  const w = new Worker(path.join(__dirname, 'sessions-index.js'), { workerData: { root, cacheDir: dir, codexRoot, stateFile: stateFileOf(), tmux, host, roots, ...mode },
+    resourceLimits: { maxOldGenerationSizeMb: 384, maxYoungGenerationSizeMb: 8 } });
+  openDirs.add(dir);
+  workerDir = dir;
+  w.unref();
+  const fail = (err) => {
+    if (worker === w) {
+      worker = null;
+      openDirs.delete(dir);
+      workerDir = '';
+    }
+    for (const { rej } of waiting.values()) rej(err);
+    waiting.clear();
+  };
