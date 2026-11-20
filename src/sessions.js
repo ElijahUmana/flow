@@ -572,3 +572,289 @@ function startIndex() {
     for (const { rej } of waiting.values()) rej(err);
     waiting.clear();
   };
+  w.on('message', (m) => {
+    if (m && m.event === 'indexed') {
+      for (const cb of onIndexedCbs) {
+        try {
+          cb({ kind: m.kind, count: m.count, ...(m.sessions ? { sessions: m.sessions, files: m.files } : {}) });
+        } catch (e) {
+          console.error(`[flow] search index: an indexed listener failed: ${e.stack || e}`);
+        }
+      }
+      return;
+    }
+    const p = m && waiting.get(m.id);
+    if (!p) return;
+    waiting.delete(m.id);
+    if (m.error) p.rej(new Error(`session index: ${m.error}`));
+    else p.res(m.result);
+  });
+  w.on('error', (err) => {
+    console.error(`[flow] session index worker failed: ${err.stack || err}`);
+    fail(err);
+  });
+  w.on('exit', (code) => {
+    if (worker === w && code !== 0) console.error(`[flow] session index worker exited with code ${code}`);
+    fail(new Error(`session index worker exited (code ${code})`));
+  });
+  worker = w;
+  return w;
+}
+
+/* Starts indexing a while after the first list(), so the first ⌘K search finds a ready index. */
+function warmIndex() {
+  try {
+    startIndex();
+  } catch (e) {
+    console.error(`[flow] could not start the session index: ${e.stack || e}`);
+  }
+}
+
+function ask(msg) {
+  const w = startIndex();
+  const id = ++nextReq;
+  return new Promise((res, rej) => {
+    waiting.set(id, { res, rej });
+    w.postMessage({ ...msg, id });
+  });
+}
+
+const shq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+
+/* Every word of the query must appear in the session: in what you typed, what Claude replied, a compaction
+   summary, the title or the folder. An exact phrase ranks first, then more matches, then the newest. */
+async function search(query, opts) {
+  const t0 = Date.now();
+  const q = String(query == null ? '' : query).trim();
+  const limit = Math.max(1, Math.min(500, Number(opts && opts.limit) || 50));
+  const [found, all, on] = await Promise.all([q ? ask({ type: 'search', query: q, limit }) : ask({ type: 'status' }), build(), runningRecent()]);
+  const byId = new Map(all.map((s) => [s.id, s]));
+  // A session id or the start of one (⌘K finds a session by its id, as a resume command starts with it) comes first.
+  const idq = /^[0-9a-f-]{4,36}$/i.test(q) && (q.match(/[0-9a-f]/gi) || []).length >= 4 ? q.toLowerCase() : '';
+  const top = Math.max(0, ...(found.results || []).map((r) => r.score || 0)) + 1;
+  const byIdq = idq ? all.filter((s) => s.id.startsWith(idq)).slice(0, limit).map((s) => ({ id: s.id, cwd: s.cwd, score: top, hits: [{ kind: 'id', text: s.id }] })) : [];
+  const ids = new Set(byIdq.map((r) => r.id));
+  const merged = [...byIdq, ...(found.results || []).filter((r) => !ids.has(r.id))].slice(0, limit);
+  const results = merged.map((r) => {
+    const s = byId.get(r.id);
+    const cwd = (s && s.cwd) || r.cwd || '';
+    return {
+      id: r.id,
+      cwd,
+      title: (s && s.title) || '',
+      firstAt: s ? s.firstAt : 0,
+      lastAt: s ? s.lastAt : 0,
+      count: s ? s.count : 0,
+      resumable: s ? s.resumable : false,
+      resume: cwd ? `cd ${shq(cwd)} && claude --resume ${r.id}` : `claude --resume ${r.id}`,
+      running: on.get(r.id) || null,
+      score: r.score,
+      hits: r.hits,
+    };
+  });
+  const total = (found.total || 0) + byIdq.filter((r) => !(found.results || []).some((x) => x.id === r.id)).length;
+  return { query: q, ms: Date.now() - t0, scanMs: found.scanMs || 0, total, index: found.index, results };
+}
+
+// ---------- Ask: the units of everything Flow can take the owner to (sessions-index.js query) ----------
+
+const onIndexedCbs = new Set();
+/* cb({ kind, count, sessions? }) each time the index takes in something new; returns a function that stops it. */
+function onIndexed(cb) {
+  onIndexedCbs.add(cb);
+  return () => onIndexedCbs.delete(cb);
+}
+
+let stateSent = null;
+let pagesFresh = null;
+/* Pages shown now are read again before a question (setPagesFresh: main's page-text.js), at most PAGES_MS of it; the
+   worker then spends at most 40 ms on what else is new, so the first results stay well under 150 ms. */
+const PAGES_MS = 40;
+function setPagesFresh(fn) {
+  pagesFresh = fn;
+}
+
+/* query({ text, k, kinds, vector, mode, after, before, cwd, sessionId, ws, fresh }) -> [{ id, kind, title, where,
+   excerpt, score, at, signals, ... }] best first. */
+async function query(opts) {
+  const o = opts && typeof opts === 'object' ? { ...opts } : {};
+  if (o.vector && !(o.vector instanceof Float32Array)) o.vector = Float32Array.from(o.vector);
+  if (o.fresh !== false) {
+    if (pagesFresh) await Promise.race([pagesFresh().catch((e) => console.error(`[flow] search index: reading the pages shown: ${e.message}`)), new Promise((r) => setTimeout(r, PAGES_MS))]);
+    const now = stateSource ? stateSource() : null;
+    if (now && now.doc && now.rev !== stateSent) {
+      stateSent = now.rev;
+      o.state = now;
+    }
+  }
+  return ask({ type: 'query', query: o });
+}
+
+const passages = (ids) => ask({ type: 'passages', ids: Array.isArray(ids) ? ids.map(String) : [] });
+const embed = (texts) => ask({ type: 'embed', texts: Array.isArray(texts) ? texts.map(String) : [] });
+const info = () => ask({ type: 'info' });
+const indexDigest = (d) => ask({ type: 'digest', digest: d });
+const conversations = (o) => ask({ type: 'conversations', opts: o && typeof o === 'object' ? o : {} });
+const segments = (sessionId) => ask({ type: 'segments', sessionId: String(sessionId || '') });
+/* How many units hold each word, out of how many ({ units, counts: [{ word, units }] }); words one edit away. */
+const df = (words) => ask({ type: 'df', words: Array.isArray(words) ? words.map(String) : [] });
+const suggest = (words) => ask({ type: 'suggest', words: Array.isArray(words) ? words.map(String) : [] });
+/* Another machine's transcripts and terminals (ASK.md Addendum D, where the index serves Flow on the Mac): what
+   search/transcript.js read of a transcript there, and a terminal's capture sent with a question. */
+const ingest = (o) => ask({ type: 'ingest', ingest: o });
+const scrollText = (o) => ask({ type: 'scroll', scroll: o });
+const fileText = (o) => ask({ type: 'file', file: o });
+/* A page's text once it has loaded (page-text.js), and a file opened in its own app (files:open). */
+const pageText = (p) => ask({ type: 'page', page: p });
+const fileOpened = (file) => ask({ type: 'opened', path: String(file || '') });
+
+// ---------- running sessions (B1) ----------
+
+const SESSION_ARG = /(?:^|\s)(?:--session-id|--resume|-r)(?:=|\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=\s|$)/i;
+let tmux = { bin: '', socket: '' };
+
+function setTmux(info) {
+  tmux = { bin: (info && info.tmux) || '', socket: (info && info.socket) || '' };
+  runningMemo = null;
+  if (worker) worker.postMessage({ type: 'tmux', tmux });
+}
+
+function run(cmd, args, env) {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { maxBuffer: 64 * 1024 * 1024, env: env ? { ...process.env, ...env } : process.env }, (err, stdout, stderr) => {
+      resolve({ code: err ? (typeof err.code === 'number' ? err.code : -1) : 0, error: err, stdout: String(stdout || ''), stderr: String(stderr || '') });
+    });
+  });
+}
+
+async function processes() {
+  const r = await run('ps', ['-axww', '-o', 'pid=,ppid=,lstart=,args='], { LC_ALL: 'C' });
+  if (r.code !== 0) throw new Error(`ps failed: ${r.stderr.trim() || (r.error && r.error.message)}`);
+  const procs = new Map();
+  for (const line of r.stdout.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+\d+:\d+:\d+\s+\d{4})\s+(.*)$/.exec(line);
+    if (m) procs.set(Number(m[1]), { ppid: Number(m[2]), start: Date.parse(m[3]), args: m[4] });
+  }
+  return procs;
+}
+
+/* The claude binary itself (any install), not a shell or wrapper that has claude on its command line. */
+function isClaude(args) {
+  const [a0, a1] = args.split(/\s+/);
+  if (/claude/i.test(path.basename(a0 || ''))) return true;
+  return /^(node|bun)$/.test(path.basename(a0 || '')) && /claude/i.test(a1 || '');
+}
+
+async function registry() {
+  const dir = path.join(root, 'sessions');
+  let names;
+  try {
+    names = await fs.promises.readdir(dir);
+  } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  }
+  const out = [];
+  await Promise.all(names.filter((n) => /^\d+\.json$/.test(n)).map(async (n) => {
+    const file = path.join(dir, n);
+    for (let attempt = 0; ; attempt++) {
+      let text;
+      try {
+        text = await fs.promises.readFile(file, 'utf8');
+      } catch (e) {
+        if (e.code === 'ENOENT') return; // the session ended while listing
+        throw e;
+      }
+      try {
+        const o = JSON.parse(text);
+        if (o && typeof o.sessionId === 'string' && Number.isInteger(o.pid)) out.push(o);
+        return;
+      } catch (e) {
+        // Claude Code rewrites these files in place, so a read can catch one half written.
+        if (attempt < 4) {
+          await new Promise((r) => setTimeout(r, 25));
+          continue;
+        }
+        // Then this process counts by its --session-id/--resume argument, if it has one.
+        if (!unreadable.has(file)) console.warn(`[flow] ${file} stayed unreadable over 100 ms: ${e.message}`);
+        unreadable.add(file);
+        return;
+      }
+    }
+  }));
+  return out;
+}
+const unreadable = new Set();
+
+/* The process this registry file describes is the one running now, not a later process given the same pid:
+   Linux keeps Claude Code's procStart as field 22 of /proc/<pid>/stat; elsewhere the process cannot have started
+   after the session it holds. */
+function sameProcess(r, p) {
+  if (typeof r.procStart === 'string' && process.platform === 'linux') {
+    let stat;
+    try {
+      stat = fs.readFileSync(`/proc/${r.pid}/stat`, 'utf8');
+    } catch (e) {
+      if (e.code === 'ENOENT' || e.code === 'ESRCH') return false;
+      throw e;
+    }
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] === r.procStart;
+  }
+  if (Number.isFinite(r.startedAt) && Number.isFinite(p.start)) return p.start <= r.startedAt + 2000;
+  return true;
+}
+
+async function flowPanes() {
+  const panes = new Map();
+  if (!tmux.bin || !tmux.socket) return panes;
+  const r = await run(tmux.bin, ['-L', tmux.socket, 'list-panes', '-a', '-F', '#{pane_pid} #{session_name}']);
+  if (r.code !== 0) {
+    if (/no server running|error connecting|No such file/i.test(r.stderr)) return panes;
+    throw new Error(`tmux list-panes: ${r.stderr.trim() || (r.error && r.error.message)}`);
+  }
+  for (const line of r.stdout.split('\n')) {
+    const m = /^(\d+) (.+)$/.exec(line);
+    if (m) panes.set(Number(m[1]), m[2]);
+  }
+  return panes;
+}
+
+/* Claude Code's own registry (~/.claude/sessions/<pid>.json) says which session each live claude process has
+   open now, also after /resume or /clear. Processes it does not list count by their --session-id or --resume
+   argument. tmux is the tmux session around the process; flowWindow is set when that is Flow's own flow_<id>. */
+async function running() {
+  const [procs, reg, panes] = await Promise.all([processes(), registry(), flowPanes()]);
+  const byPid = new Map();
+  for (const r of reg) {
+    const p = procs.get(r.pid);
+    if (!p) continue; // a registry file left behind by a process that is gone
+    // Claude Code wrote the file, and its start time (procStart, else startedAt) proves the pid is still that process,
+    // whatever its binary is called (an install can run as .../claude/current). A file without either must name claude.
+    if (typeof r.procStart !== 'string' && !Number.isFinite(r.startedAt) && !isClaude(p.args)) continue;
+    if (!sameProcess(r, p)) continue; // the pid now belongs to a newer process
+    byPid.set(r.pid, { id: r.sessionId.toLowerCase(), pid: r.pid, status: String(r.status || ''), cwd: String(r.cwd || ''), tmux: String(r.tmux || '').split(':')[0], flowWindow: '' });
+  }
+  for (const [pid, p] of procs) {
+    if (byPid.has(pid) || !isClaude(p.args) || /(^|\s)--fork-session(\s|$)/.test(p.args)) continue;
+    const m = SESSION_ARG.exec(p.args);
+    if (m) byPid.set(pid, { id: m[1].toLowerCase(), pid, status: '', cwd: '', tmux: '', flowWindow: '' });
+  }
+  for (const e of byPid.values()) {
+    for (let q = e.pid, i = 0; q > 1 && i < 64; i++) {
+      const name = panes.get(q);
+      if (name) {
+        e.tmux = name;
+        e.flowWindow = name.startsWith('flow_') ? name.slice(5) : '';
+        break;
+      }
+      const p = procs.get(q);
+      if (!p) break;
+      q = p.ppid;
+    }
+  }
+  return [...byPid.values()];
+}
+
+module.exports = { list, has, search, running, setClaudeDir, setCodexDir, setCacheDir, setStateFile, setTmux, setPagesFresh, setHost, setRoots, setMode, stop,
+  query, passages, embed, info, indexDigest, conversations, segments, df, suggest, pageText, fileOpened, ingest, scrollText, fileText, onIndexed };
+
