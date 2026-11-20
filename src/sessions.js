@@ -857,4 +857,3 @@ async function running() {
 
 module.exports = { list, has, search, running, setClaudeDir, setCodexDir, setCacheDir, setStateFile, setTmux, setPagesFresh, setHost, setRoots, setMode, stop,
   query, passages, embed, info, indexDigest, conversations, segments, df, suggest, pageText, fileOpened, ingest, scrollText, fileText, onIndexed };
-
