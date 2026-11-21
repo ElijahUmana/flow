@@ -46,3 +46,51 @@
 :is(#sblist,#rplist) .wsr .wsi{width:14px;height:14px;flex:none;border-radius:4px;background-size:1600px 1000px!important;background-position:-238px -94px!important;filter:brightness(2.1) saturate(1.5);box-shadow:inset 0 0 0 1px rgba(255,255,255,.12)}
 :is(#sblist,#rplist) .wsr .m{font-weight:400}
 :is(#sblist,#rplist) .wsr.dropon,:is(#sblist,#rplist) .wsr.drop{background:rgba(255,255,255,.16);box-shadow:inset 0 0 0 1.5px rgba(255,255,255,.6)}
+:is(#sblist,#rplist) .wsr.drop-before::before,:is(#sblist,#rplist) .wsr.drop-after::after{content:"";position:absolute;left:8px;right:8px;height:2px;border-radius:1px;background:rgba(255,255,255,.65);pointer-events:none}
+:is(#sblist,#rplist) .wsr.drop-before::before{top:-2px}
+:is(#sblist,#rplist) .wsr.drop-after::after{bottom:-2px}
+:is(#sblist,#rplist) .wsc{padding-left:calc(var(--wd, 1) * 12px);margin-bottom:4px}
+:is(#sblist,#rplist) .wsc .empty{padding:3px 8px 4px 30px}
+:is(#sblist,#rplist) .wsc>.grp:first-child{padding-top:5px}
+.wslive{flex:none;width:6px;height:6px;border-radius:50%;background:#f4f4f6;animation:livepulse 1.8s ease-out infinite}
+@keyframes livepulse{0%{box-shadow:0 0 0 0 rgba(255,255,255,.55)}70%{box-shadow:0 0 0 5px rgba(255,255,255,0)}100%{box-shadow:0 0 0 0 rgba(255,255,255,0)}}
+/* an agent's state on its row: working (white, breathing), waiting on the owner (amber), asleep (a ring) */
+.tr .st{flex:none;width:6px;height:6px;border-radius:50%}
+.tr .st.working{background:#f4f4f6;animation:livepulse 1.8s ease-out infinite}
+.tr .st.waiting{background:#e0a458}
+.tr .st.asleep{box-shadow:inset 0 0 0 1px #77777d}
+/* the keys' row while the list has them */
+:is(#sblist,#rplist):focus .tr.kb{box-shadow:inset 0 0 0 1px rgba(255,255,255,.32)}
+:is(#sblist,#rplist):focus .wsr.kb.here{box-shadow:inset 0 0 0 1px rgba(255,255,255,.4)}
+/* a workspace's board in miniature, beside its row */
+.wscard{width:300px}
+.wscard .wsc-h{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:8px}
+.wscard .wsc-n{color:#ececf0;font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wscard .wsc-f{flex:none;max-width:45%;color:var(--faint);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wscard .wsc-map{position:relative;margin:0 auto;border-radius:6px;overflow:hidden;background-size:1600px 1000px!important;box-shadow:inset 0 0 0 1px rgba(255,255,255,.08)}
+.wscard .mw{position:absolute;border-radius:2px;background:rgba(10,10,11,.92);box-shadow:inset 0 0 0 1px rgba(255,255,255,.16);overflow:hidden}
+.wscard .mw.team{background:rgba(16,16,18,.94)}
+.wscard .mw.page{background:rgba(232,232,236,.88)}
+.wscard .mw.note{background:rgba(40,40,44,.96)}
+.wscard .mw.working{box-shadow:inset 0 0 0 1px rgba(255,255,255,.8)}
+.wscard .mw.waiting{box-shadow:inset 0 0 0 1px rgba(224,164,88,.9)}
+.wscard .mw.asleep{opacity:.42}
+.wscard .mw b{display:block;padding:2px 3px;font:500 8px var(--sans);color:#d2d2d6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wscard .mw.page b{color:#2a2a2e}
+.wscard .mv{position:absolute;border:1px solid rgba(255,255,255,.7);border-radius:2px;box-shadow:0 0 0 999px rgba(0,0,0,.18)}
+.wscard .wsc-s{margin-top:8px;color:var(--dim);font-size:11px}
+/* the list's scrollbar: thin, dark, there while the pointer is over the list (Linux draws a light one otherwise) */
+:is(#sblist,#rplist)::-webkit-scrollbar{width:8px}
+:is(#sblist,#rplist)::-webkit-scrollbar-track{background:transparent}
+:is(#sblist,#rplist)::-webkit-scrollbar-thumb{background:transparent;border-radius:4px;border:2px solid transparent;background-clip:padding-box}
+:is(#sblist,#rplist):hover::-webkit-scrollbar-thumb{background-color:rgba(255,255,255,.13)}
+:is(#sblist,#rplist)::-webkit-scrollbar-thumb:hover{background-color:rgba(255,255,255,.24)}
+:is(#sblist,#rplist) .tr.askrow{margin-bottom:4px}
+:is(#sblist,#rplist) .tr.askrow .g{color:#8fb4ff;font-size:11px}
+:is(#sblist,#rplist) .tr.askrow .l{color:#e8e8ec}
+:is(#sblist,#rplist) .tr.askrow .m{flex:none;min-width:0;color:#6a6a72}
+/* what a folded workspace holds, on its row in the tree (sidebar.js holdsHTML) */
+#sblist .wsr .wsa{flex:none;display:flex;gap:6px;font-size:10.5px;font-weight:400;color:#5c5c62;font-variant-numeric:tabular-nums}
+#sblist .wsr .wsa i{font-style:normal;margin-right:2px;color:#4a4a50}
+#sblist .wsr:hover .wsa{color:#77777d}
+
