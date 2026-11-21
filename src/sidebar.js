@@ -574,3 +574,579 @@
   }
   /* The left sidebar: the workspaces only, nested (owner, Dec 18 13:18: no agents, notes, browser or files under any of
      them; those are the right sidebar's). A pop-out's tree starts at the workspace it shows. */
+  function treeHTML() {
+    let html = '';
+    const walk = (ws, depth) => {
+      if (!listed(ws)) return;
+      html += wsRowHTML(ws, depth);
+      if (wsOpen(ws)) kidsOf(ws).forEach((c) => walk(c, depth + 1));
+    };
+    (SOLO ? [byId(SOLO) || A.WS[A.cur]] : tops()).forEach((ws) => walk(ws, 0));
+    return html;
+  }
+  /* The next or previous top-level workspace (a two-finger swipe over the sidebar): false when there is none. */
+  function stepTop(dir) {
+    if (SOLO || !A) return false;
+    const list = tops().filter(listed), now = A.WS[A.cur], top = A.topOf ? A.topOf(now) : now;
+    const to = list[list.indexOf(top) + dir];
+    return !!to && goNode(to) !== false;
+  }
+
+  /* ---------- ⌘K: older sessions from flow.sessions.search, each with where it runs now; a conversation that is
+     running is never opened a second time (B1) ---------- */
+  let found = { q: '', results: null, total: 0, error: '' }, findSeq = 0, findTimer = 0, sessAll = false;
+  /* The search reads what was said, and a query that starts a session id finds that session (sessions.js). */
+  function findSessions(qv) {
+    clearTimeout(findTimer);
+    const seq = ++findSeq;
+    if (!qv) { found = { q: '', results: null, total: 0, error: '' }; return; }
+    findTimer = setTimeout(() => flow.sessions.search(qv, { limit: sessAll ? 500 : 100 }).then((r) => {
+      if (seq !== findSeq) return;
+      found = { q: qv, results: (r && r.results) || [], total: (r && r.total) || 0, index: r && r.index, error: '' };
+      render();
+      /* while the index is still being made, or may miss the last seconds of transcripts, ask again until it is done */
+      if (r && r.index && (r.index.building || r.index.updating)) findTimer = setTimeout(() => { if (seq === findSeq && q.value.trim().toLowerCase() === qv) findSessions(qv); }, 2000);
+    }, (err) => {
+      if (seq !== findSeq) return;
+      console.error('could not search the sessions', err);
+      found = { q: qv, results: [], total: 0, error: (err && err.message) || String(err) };
+      render();
+    }), 180);
+  }
+  const foundById = (id) => (found.results || []).find((s) => s.id === id) || null;
+  const runsAt = (r) => (r.tmux ? `tmux session ${r.tmux}` : r.cwd ? tilde(r.cwd) : `process ${r.pid}`);
+  /* The Flow window a running session is in: { ws, w } when open, { ws, closed } when closed; null when none. */
+  function flowWinOf(r) {
+    if (!r || !r.flowWindow) return null;
+    for (const ws of A.WS) {
+      const w = findWin(ws, r.flowWindow);
+      if (w) return { ws, w };
+      const c = ws.closed.find((x) => x.id === r.flowWindow);
+      if (c) return { ws, closed: c };
+    }
+    return null;
+  }
+  /* A claude in a pane of Flow's own tmux server for a window Flow no longer has is one Flow has just ended, still
+     exiting: it is not running for the sidebar, and pty starts the new claude once it has gone. */
+  const runningOf = (r) => (r && r.flowWindow && !flowWinOf(r) ? null : r);
+  function foundRowHTML(s, qv) {
+    const title = s.title || 'untitled session';
+    const hit = (s.hits || []).find((h) => h.kind !== 'title' && h.kind !== 'id');
+    const said = !hit ? tilde(s.cwd) : hit.kind === 'folder' ? tilde(hit.text) : hit.kind === 'why' ? hit.text : `${hit.kind}: ${hit.text}`;
+    const on = runningOf(s.running);
+    const at = flowWinOf(on);
+    const run = !on ? '' : at ? `open in ${at.ws.name}` : `running in ${runsAt(on)}`;
+    const gone = s.resumable === false;
+    const parts = [gone ? 'cannot be resumed' : '', hl(said, qv), s.lastAt ? esc(ago(s.lastAt)) : '', run ? esc(run) : '', s.id.includes(qv) ? hl(s.id, qv) : ''].filter(Boolean);
+    return `<div class="tr srow${gone ? ' dim' : ''}" draggable="${gone || at ? 'false' : 'true'}" data-sess="${esc(s.id)}" title="${esc(`id ${s.id}`)}"><span class="g">›_</span><span class="l">${hl(title, qv)}<span class="p">${parts.join(' · ')}</span></span></div>`;
+  }
+  /* While the index is still being made, the results fill in by themselves (findSessions asks again). */
+  function foundHTML(qv) {
+    const head = '<div class="sec">sessions</div>';
+    if (found.q !== qv || !found.results) return `${head}<div class="empty">searching…</div>`;
+    if (found.error) return `${head}<div class="empty">could not search them: ${esc(found.error)}</div>`;
+    const opened = openSessionIds();
+    const list = found.results.filter((s) => !opened.has(s.id));
+    if (!list.length) return '';
+    const more = !sessAll && found.total > found.results.length ? `<div class="empty more" data-more="1">${found.total - found.results.length} more, show them</div>` : '';
+    return head + list.map((s) => foundRowHTML(s, qv)).join('') + more;
+  }
+  /* ---------- ⌘K: pages that are neither saved in a workspace nor open anywhere, from notes.js's page records; only
+     the owner's × deletes one ---------- */
+  const recordOf = (k) => (NOTES() && NOTES().records ? NOTES().records().find((r) => r.key === k) || null : null);
+  function loosePages(qv) {
+    if (!NOTES() || !NOTES().records) return [];
+    const kept = new Set();
+    A.WS.forEach((ws) => {
+      (ws.saved || []).forEach((s) => kept.add(normUrl(s.url)));
+      openPages(ws).forEach((p) => kept.add(normUrl(p.url)));
+    });
+    return NOTES().records().filter((r) => !kept.has(r.key) && `${r.name || ''} ${r.title || ''} ${r.url}`.toLowerCase().includes(qv)).sort((a, b) => (b.at || 0) - (a.at || 0));
+  }
+  function looseRowHTML(r, qv) {
+    const site = r.url.replace(/^https?:\/\/(www\.)?/, '').split(/[/?#]/)[0];
+    return `<div class="tr dim" data-act="rec|${esc(r.key)}" data-ws="${esc(A.WS[A.cur].id)}"><span class="g">↗</span><span class="l">${hl(r.name || r.title || site, qv)}<span class="p">${hl(site, qv)}</span></span><span class="x" data-delpage="${esc(r.key)}" title="delete it">×</span></div>`;
+  }
+  function deletePage(k) {
+    const d = NOTES().deletePage(k);
+    render();
+    if (d) toast(`deleted ${d.title}`, 6000, { label: 'undo', run: () => { d.undo(); render(); } });
+  }
+  function searchHTML(qv) {
+    const match = (r) => (r.label + ' ' + r.path + ' ' + r.text).toLowerCase().includes(qv);
+    const here = A.WS[A.cur];
+    /* By kind (owner, Nov 7: "properly separating different kind of search results"): in each, what is in this workspace
+       first, then the same kind in other workspaces with the workspace's name on its second line, nothing more. */
+    const all = [here, ...(SOLO ? [] : A.WS.filter((w) => w !== here))].flatMap((w) => rowsFor(w, true).filter(match).map((r) => ({ r, w })));
+    const kindOf = (r) => (r.grp === 'space' ? 'workspaces' : r.grp === 'browser' ? 'pages' : r.grp);
+    const row = ({ r, w }) => rowHTML(r, qv, w === here || r.act === 'zone|' ? '' : w.name);
+    let html = '';
+    for (const k of KINDS) {
+      const list = all.filter(({ r }) => kindOf(r) === k);
+      const loose = k === 'pages' && !SOLO ? loosePages(qv) : [];
+      if (list.length || loose.length) html += `<div class="sec">${k}</div>` + list.map(row).join('') + loose.map((r) => looseRowHTML(r, qv)).join('');
+    }
+    if (!SOLO) html += foundHTML(qv);
+    /* with a question to ask, no word results is not "nothing found": Ask finds by meaning too (locally) */
+    const ask = askRowHTML();
+    return ask + (html || (ask ? '' : '<div class="empty">nothing found</div>'));
+  }
+  const KINDS = ['agents', 'notes', 'pages', 'files', 'workspaces'];
+
+  /* ---------- ⌘K: Ask (ask.js). The first row offers to ask the search as a question; it is the one lit, so Enter
+     asks, when the search reads as a question or a description (owner, Dec 18: "rough English descriptions"). ---------- */
+  const ASK = () => window.FlowAsk;
+  const asking = (text) => !!ASK() && text.split(/\s+/).filter(Boolean).length >= 2;
+  function askRowHTML() {
+    const text = q.value.trim();
+    if (!asking(text)) return '';
+    return `<div class="tr askrow" data-act="ask|"><span class="g">✦</span><span class="l">${esc(text)}</span><span class="m">${ASK().isQuestion(text) ? '⏎ ask' : '⌥⏎ ask'}</span></div>`;
+  }
+  /* Open a found session from what the search said of it, at once: one running in a Flow window goes to that window;
+     otherwise it resumes in a new window here, also when a claude outside Flow runs it (owner, Dec 17: one conversation
+     open in several windows is fine). Where it is live elsewhere, the window opens framed with where (pty's term:held,
+     app.js renderElsewhere): its claude shows it live elsewhere, or, when its launcher cannot, starts once it is free or
+     on branch (term.js waits and tries again). */
+  /* The Flow window, open or closed, that holds a conversation, as flowWinOf gives it; null when none does. */
+  function flowWinWith(id) {
+    for (const ws of A.WS) {
+      const w = ws.windows.find((x) => x.sessionId === id);
+      if (w) return { ws, w };
+      const c = ws.closed.find((x) => x.sessionId === id);
+      if (c) return { ws, closed: c };
+    }
+    return null;
+  }
+  /* A second click on the same session while the first is still asking whether it runs does nothing more. */
+  const opening = new Set();
+  async function openFound(id) {
+    if (opening.has(id)) return null;
+    opening.add(id);
+    try {
+      return await openFoundOnce(id);
+    } finally {
+      opening.delete(id);
+    }
+  }
+  async function openFoundOnce(id) {
+    const s = foundById(id);
+    return s ? openConversation(s) : null;
+  }
+  /* s: { id, cwd, title, resumable, running, host } as the search gives a session. running undefined: not known (Ask's
+     places), so main's own list is asked, as for a mark that may be old. host: a conversation on the VM (Ask's search
+     runs there too), which opens in a window on the VM. keepQuery: the search stays as it is (Ask keeps its question
+     there). Resolves to the window it is in now (a closed one reopened), null when none. */
+  async function openConversation(s, keepQuery) {
+    const id = s.id;
+    const done = () => { if (!keepQuery) { q.value = ''; findSessions(''); } };
+    let on = s.running === undefined ? null : runningOf(s.running);
+    /* a Flow window that already holds it, even one whose claude has not started yet, is where it opens */
+    let at = flowWinOf(on) || flowWinWith(id);
+    /* the search's mark can be a claude that has exited since, or one whose pane Flow has just closed that is still
+       exiting, or one a Flow window has started since: main's own list (this Mac's) is asked before a new window opens */
+    if (!at && !s.host && (on || s.running === undefined)) {
+      on = runningOf(await runningNow(s));
+      at = flowWinOf(on) || flowWinWith(id);
+    }
+    if (at) {
+      done();
+      perform(at.w ? `win|${at.w.id}` : `reopen|${at.closed.id}`, A.WS.indexOf(at.ws));
+      return at.w || findWin(at.ws, at.closed.id) || null;
+    }
+    if (s.resumable === false) { toast(`${s.title || 'that session'} cannot be resumed: its transcript is gone`, 5000); return null; }
+    const ws = A.WS[A.cur];
+    const note = NOTES() ? NOTES().take(s.id) : '';
+    const runs = s.host ? { host: s.host, where: 'on the VM', cwd: s.cwd || '~' } : { where: 'this Mac', cwd: tilde(s.cwd) || ws.folder };
+    const w = addWindow(ws, { id: newId('w'), type: 'term', title: '', label: s.title || '', ...runs, note, noted: !!note, cmd: 'claude', sessionId: s.id, resume: true, ...freeSpot(ws, 34, 42) });
+    done();
+    sessAll = false;
+    render();
+    focusWin(ws, w);
+    return w;
+  }
+  async function runningNow(s) {
+    try {
+      return (await flow.sessions.running()).find((x) => x.id === s.id) || null;
+    } catch (err) {
+      console.error(`could not check whether ${s.id} is still running`, err);
+      return s.running;
+    }
+  }
+  /* A closed agent comes back at once; where another window holds its conversation now, it comes back framed with
+     where (owner, Dec 17: one conversation open in several windows is fine). */
+  function reopenAgent(ws, wid) {
+    if (ws.closed.some((x) => x.id === wid)) reopen(ws, wid);
+  }
+
+  /* ---------- drawing ---------- */
+  let dragItem = null, pressed = false, held = false, windowDrag = () => false, windowDrop = () => false, windowCancel = () => {}, nativeDragEnd = () => {};
+  /* The list as last drawn, until anything else changes it (a rename in place, a highlight): the same list again is
+     left as it is, since replacing it ends the typing run (what one ⌘Z undoes) of whatever editor has the keys. The
+     list's own attributes (the pointer's group, a drag's classes) do not count. */
+  let drawn = null;
+  const byOthers = (recs, list = sblist) => recs.some((r) => r.target !== list || r.type !== 'attributes');
+  const touched = new MutationObserver((recs) => { if (byOthers(recs)) drawn = null; });
+  /* The right sidebar's list (FlowShell.right, attach): what is in the workspace on screen, its agents, notes, browser and
+     files, with the rows, menus, renames and drags they always had. Drawn while it is out. */
+  let rlist = null, drawnR = null;
+  const touchedR = new MutationObserver((recs) => { if (byOthers(recs, rlist)) drawnR = null; });
+  const lists = () => (rlist ? [sblist, rlist] : [sblist]);
+  const inList = (el) => (el && lists().find((l) => l.contains(el))) || null;
+  const rightOut = () => { const R = window.FlowShell && window.FlowShell.right; return !R || !R.isOpen || R.isOpen(); };
+  function renderHere() {
+    if (!rlist || !rightOut()) return;
+    const html = contentHTML(A.WS[A.cur], 0);
+    if (html === drawnR && !byOthers(touchedR.takeRecords(), rlist)) return;
+    rlist.innerHTML = html;
+    touchedR.takeRecords();
+    drawnR = html;
+  }
+  /* Never while something in a sidebar is being renamed in place: a redraw would take the name being typed away.
+     Not between a press and its release either: the row under the pointer would be replaced and the click lost; it
+     draws right after the click instead. */
+  function render() {
+    if (pressed) { held = true; return; }
+    if (!A || !A.WS[A.cur] || A.dragging || dragItem || (A.renaming && inList(A.renaming.el))) return;
+    /* the workspace on screen changed some other way (a swipe, four fingers, a pill): the keys' row goes with it */
+    if (A.cur !== cursorCur) {
+      cursorCur = A.cur;
+      if (!cursor || cursor.split('|')[1] === 'ws') cursor = `${A.WS[A.cur].id}|ws|${A.WS[A.cur].id}`;
+    }
+    renderHere();
+    const qv = q.value.trim().toLowerCase();
+    const html = qv ? searchHTML(qv) : treeHTML();
+    if (html === drawn && !byOthers(touched.takeRecords())) return;
+    sblist.innerHTML = html;
+    if (qv) markPick();
+    else markCursor();
+    touched.takeRecords();
+    drawn = html;
+  }
+  /* ⌘K from the keyboard: one result is lit (the first, until ↓ or ↑ picks another), and Enter opens it as a click
+     would. */
+  let picked = '';
+  const rowKey = (x) => x.dataset.act || `sess|${x.dataset.sess}`;
+  function markPick() {
+    const list = [...sblist.querySelectorAll('.tr[data-act], .srow')];
+    /* until ↓ or ↑ picks one: the ask row when the search reads as a question, else the first result */
+    const first = list[0] && list[0].dataset.act === 'ask|' && list.length > 1 && !ASK().isQuestion(q.value.trim()) ? 1 : 0;
+    const i = list.findIndex((x) => rowKey(x) === picked);
+    const at = i >= 0 ? i : first;
+    list.forEach((x, i) => x.classList.toggle('sel', i === at));
+    return list[at] || null;
+  }
+  /* A result picked in ⌘K, by a click or by Enter: the search is over, and the list is back. A row of the tree picked by
+     a click is shown and the keys stay in the list, at that row (the arrows go on from there). */
+  function pickResult(tr, at) {
+    if (!tr) return;
+    if (tr.dataset.act === 'ask|') { ASK().ask(q.value.trim(), at != null ? { at } : {}); return; }
+    if (tr.classList.contains('srow')) { openFound(tr.dataset.sess); return; }
+    const wi = A.WS.indexOf(wsAt(tr));
+    if (wi < 0) return;
+    const searching = !!q.value.trim();
+    if (!searching) setCursor(tr);
+    perform(tr.dataset.act, wi, !searching);
+    if (searching) { q.value = ''; findSessions(''); render(); } else keysToList();
+  }
+
+  /* ---------- the keys in the tree: a cursor row (.kb), kept by its workspace and act across redraws ---------- */
+  let cursor = '', cursorCur = -1;
+  const curKey = (tr) => `${tr.dataset.ws || ''}|${tr.dataset.act || ''}`;
+  const visibleRows = () => [...sblist.querySelectorAll('.tr[data-act]')].filter((x) => x.getClientRects().length);
+  function setCursor(tr) {
+    cursor = tr ? curKey(tr) : '';
+    markCursor();
+  }
+  function markCursor() {
+    let at = null;
+    sblist.querySelectorAll('.tr.kb').forEach((x) => x.classList.remove('kb'));
+    if (cursor) at = visibleRows().find((x) => curKey(x) === cursor) || null;
+    if (at) at.classList.add('kb');
+    touched.takeRecords();
+    return at;
+  }
+  function keysToList() {
+    if (document.activeElement !== sblist) sblist.focus({ preventScroll: true });
+  }
+  /* Landing on a row shows what it stands for when that is already there (a workspace, a window, a tab, a space); a
+     closed agent, a saved page that is not open, a closed note, a section wait for Enter. */
+  const LANDS = new Set(['ws', 'win', 'mate', 'tab', 'zone', 'saved', 'note']);
+  function land(tr) {
+    const [k] = tr.dataset.act.split('|');
+    if (!LANDS.has(k)) return;
+    const ws = wsAt(tr);
+    if (!ws) return;
+    if (k === 'note' && !ws.windows.some((x) => x.noteId === tr.dataset.act.slice(5))) return;
+    if (k === 'saved') { const s = (ws.saved || []).find((x) => x.id === tr.dataset.act.slice(6)); if (!s || !openOf(s, openPages(ws))) return; }
+    perform(tr.dataset.act, A.WS.indexOf(ws), true);
+    keysToList();
+  }
+  let landTimer = 0;
+  function moveCursor(to, repeat) {
+    if (!to) return;
+    setCursor(to);
+    to.scrollIntoView({ block: 'nearest' });
+    clearTimeout(landTimer);
+    /* a held arrow shows only where it stops, so passing over workspaces does not start every terminal in them */
+    if (repeat) landTimer = setTimeout(() => { const at = markCursor(); if (at) land(at); }, 140);
+    else land(to);
+  }
+  /* The row above a row in the tree: a workspace's parent, or the workspace a row of its contents is in. */
+  function parentRow(tr) {
+    if (tr.classList.contains('wsr')) {
+      const p = parentOf(wsAt(tr));
+      return p ? sblist.querySelector(`.wsr[data-wsid="${CSS.escape(p.id)}"]`) : null;
+    }
+    const box = tr.closest('.wsc');
+    return box ? sblist.querySelector(`.wsr[data-wsid="${CSS.escape(box.dataset.of)}"]`) : null;
+  }
+  function listKey(e) {
+    if (e.target !== sblist || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || q.value.trim()) return;
+    const rows = visibleRows();
+    if (!rows.length) return;
+    const at = rows.findIndex((x) => curKey(x) === cursor);
+    const row = at >= 0 ? rows[at] : null;
+    const tog = row && row.querySelector('[data-tog]');
+    const open = tog && tog.dataset.down === '1';
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const i = at < 0 ? (e.key === 'ArrowDown' ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1)));
+      if (i !== at) moveCursor(rows[i], e.repeat);
+      return;
+    }
+    if (e.key === 'Home' || e.key === 'End') { e.preventDefault(); moveCursor(rows[e.key === 'Home' ? 0 : rows.length - 1], false); return; }
+    if (!row) return;
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      if (tog && !open) { toggleKey(tog.dataset.tog, false); keysToList(); } else if (tog && rows[at + 1]) moveCursor(rows[at + 1], false);
+      return;
+    }
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      if (tog && open) { toggleKey(tog.dataset.tog, true); keysToList(); return; }
+      const up = parentRow(row);
+      if (up) moveCursor(up, false);
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      clearTimeout(landTimer);
+      const [k] = row.dataset.act.split('|');
+      if (k === 'ws') { land(row); A.toBoard(); return; }
+      perform(row.dataset.act, A.WS.indexOf(wsAt(row)), false);
+      if (document.activeElement === sblist && A.toBoard) A.toBoard();
+      return;
+    }
+    if (e.key === 'Escape') { e.preventDefault(); setCursor(null); A.toBoard(); return; }
+    /* the first character typed goes to the row's window with the keys, as going to a window from its row always left it
+       ready to type: a terminal is sent it; a note or a field gets it as the keys move there */
+    if (e.key.length === 1 && TYPES.has(row.dataset.act.split('|')[0])) typeThrough(e, row);
+  }
+  const TYPES = new Set(['win', 'mate', 'tab', 'note', 'saved']);
+  function typeThrough(e, row) {
+    const ws = wsAt(row);
+    if (!ws) return;
+    const [k, id] = row.dataset.act.split('|');
+    const w = k === 'note' ? ws.windows.find((x) => x.noteId === id) : k === 'saved' ? null : findWin(ws, id);
+    if (k === 'saved') { const s = (ws.saved || []).find((x) => x.id === id), at = s && openOf(s, openPages(ws)); if (!at) return; }
+    else if (!w) return;
+    clearTimeout(landTimer);
+    perform(row.dataset.act, A.WS.indexOf(ws), false);
+    if (w && isTerm(w) && A.typeTo && A.typeTo(w, e.key)) e.preventDefault();
+  }
+
+  /* ---------- pointing at a workspace's row: its board in miniature, from the windows' places, kept live while
+     shown ---------- */
+  let wsCardEl = null, wsCardTimer = 0, wsCardLive = 0, wsCardRow = null;
+  const KIND = { term: 'agent', team: 'team', page: 'page', note: 'note' };
+  function wsCardHTML(ws) {
+    const shown = A.shownWindows ? A.shownWindows(ws) : [];
+    const { vw, vh } = A.size ? A.size() : { vw: 16, vh: 10 };
+    const v = A.view ? A.view(ws) : { x: 0, y: 0, w: 100, h: 100 };
+    const all = [...shown.map((x) => x.g), v];
+    const x0 = Math.min(...all.map((g) => g.x)), y0 = Math.min(...all.map((g) => g.y));
+    const x1 = Math.max(...all.map((g) => g.x + g.w)), y1 = Math.max(...all.map((g) => g.y + g.h));
+    const W = 276, H = 150, sw = ((x1 - x0) / 100) * vw, sh = ((y1 - y0) / 100) * vh;
+    const k = Math.min(W / Math.max(1, sw), H / Math.max(1, sh));
+    const px = (g) => ({ l: ((g.x - x0) / 100) * vw * k, t: ((g.y - y0) / 100) * vh * k, w: (g.w / 100) * vw * k, h: (g.h / 100) * vh * k });
+    const box = (g, cls, inner = '') => { const p = px(g); return `<i class="${cls}" style="left:${p.l.toFixed(1)}px;top:${p.t.toFixed(1)}px;width:${Math.max(2, p.w).toFixed(1)}px;height:${Math.max(2, p.h).toFixed(1)}px">${p.w > 46 && p.h > 14 ? inner : ''}</i>`; };
+    const wins = shown.map(({ w, g }) => {
+      const st = A.agentState ? A.agentState(w) : '';
+      const title = isTerm(w) ? termTitle(w) : w.type === 'note' ? noteName(noteById(ws, w.noteId) || { title: 'note' }) : (openPages(ws).find((p) => p.w === w && p.i === (w.tab || 0)) || {}).title || 'page';
+      return box(g, `mw ${w.type}${st ? ` ${st}` : ''}`, `<b>${esc(title)}</b>`);
+    }).join('');
+    const terms = [...ws.windows, ...ws.closed].filter(isTerm);
+    const count = (st) => ws.windows.filter((w) => A.agentState && A.agentState(w) === st).length;
+    const facts = [
+      terms.length ? `${terms.length} agent${terms.length === 1 ? '' : 's'}` : '',
+      count('working') ? `${count('working')} working` : '', count('waiting') ? `${count('waiting')} waiting` : '', count('asleep') ? `${count('asleep')} asleep` : '',
+      ws.windows.filter((w) => w.type === 'page').length ? `${ws.windows.filter((w) => w.type === 'page').length} pages` : '',
+      ws.windows.filter((w) => w.type === 'note').length ? `${ws.windows.filter((w) => w.type === 'note').length} notes` : '',
+    ].filter(Boolean).join(' · ');
+    const zn = curSpace(ws) ? zoneById(ws, curSpace(ws)) : null;
+    return `<div class="wsc-h"><span class="wsc-n">${esc(ws.name)}${zn ? ` › ${esc(zn.name)}` : ''}</span><span class="wsc-f">${esc(tilde(ws.folder || ''))}</span></div>`
+      + `<div class="wsc-map" style="width:${(sw * k).toFixed(1)}px;height:${(sh * k).toFixed(1)}px;background:${esc(ws.bg || '#141416')}">${wins}${box(v, 'mv')}</div>`
+      + `<div class="wsc-s">${esc(facts || (shown.length ? '' : 'empty'))}</div>`;
+  }
+  function showWsCard(row) {
+    hideWsCard();
+    const ws = byId(row.dataset.wsid);
+    if (!ws || !row.isConnected) return;
+    wsCardEl = document.createElement('div');
+    wsCardEl.className = 'sbcard wscard';
+    wsCardEl.innerHTML = wsCardHTML(ws);
+    document.body.appendChild(wsCardEl);
+    const r = row.getBoundingClientRect(), m = wsCardEl.getBoundingClientRect();
+    wsCardEl.style.left = `${sb.getBoundingClientRect().right + 8}px`;
+    wsCardEl.style.top = `${Math.max(6, Math.min(r.top - 6, innerHeight - m.height - 6))}px`;
+    wsCardLive = setInterval(() => { if (wsCardEl && row.isConnected) wsCardEl.innerHTML = wsCardHTML(ws); else hideWsCard(); }, 1000);
+  }
+  function hideWsCard() {
+    clearTimeout(wsCardTimer);
+    clearInterval(wsCardLive);
+    if (wsCardEl) { wsCardEl.remove(); wsCardEl = null; }
+  }
+
+  /* ---------- going to things, and organizing them ---------- */
+  /* quiet: shown, the keys staying where they are. */
+  function perform(act, wi, quiet) {
+    const [k, a, b] = act.split('|');
+    if (k === 'ws') { const ws = byId(a); if (ws) goNode(ws); return; }
+    if (!SOLO && wi !== A.cur) go(wi);
+    const ws = A.WS[wi];
+    if (k === 'win' || k === 'mate') { focusWin(ws, findWin(ws, a), quiet); return; }
+    if (k === 'tab') { const w = findWin(ws, a); if (w) showTab(ws, w, +b, quiet); return; }
+    if (k === 'reopen') { reopenAgent(ws, a); return; }
+    if (k === 'zone') { showSpace(ws, a); return; }
+    if (k === 'folder' || k === 'sec') { toggleKey(`${ws.id}:f:${a}`); return; }
+    if (k === 'sleep') { toggleKey(`${ws.id}:s:${a || 'main'}`); return; }
+    if (k === 'saved') { if (quiet) { const s = (ws.saved || []).find((x) => x.id === a); const at = s && openOf(s, openPages(ws)); if (at) { showTab(ws, at.w, at.i, true); return; } } openSaved(ws, a); return; }
+    if (k === 'rec') { const r = recordOf(act.slice(4)); if (r) { q.value = ''; findSessions(''); openUrl(ws, r.url); } return; }
+    if (k === 'files') { window.FlowFiles.perform(ws, act); return; }
+    if (k === 'newsec') { renameSectionRow(ws, NOTES().newSection(ws, withZone({ holds: a }, b && zoneById(ws, b) ? b : '')).id); return; }
+    if (k === 'newzone') { const zn = A.addZone(ws, a && zoneById(ws, a) ? a : ''); if (zn) renameZoneRow(ws, zn.id); return; }
+    if (k === 'note') { const w = quiet && ws.windows.find((x) => x.noteId === a); if (w) focusWin(ws, w, true); else openNote(ws, a); }
+  }
+  /* Moves an agent, note or page, open or closed, to a sub-workspace of its workspace (zoneId; null for the main
+     space) or to another workspace (to). Organizing is moving a tool to the goal it serves, one way for every tool. */
+  function moveTo(ws, what, zoneId, to) {
+    const [k, id] = what.split('|');
+    const other = to && to !== ws ? to : null;
+    /* a section moves to another space of its workspace with everything in it */
+    if (k === 'sec' || k === 'folder') {
+      if (!other && NOTES() && NOTES().moveSection) NOTES().moveSection(ws, id, zoneId || '');
+      return;
+    }
+    if (k === 'closed') {
+      const w = ws.closed.find((x) => x.id === id);
+      if (!w) return;
+      delete w.zone;
+      if (other) { ws.closed.splice(ws.closed.indexOf(w), 1); other.closed.push(w); } else if (zoneId) w.zone = zoneId;
+      render();
+      save();
+      return;
+    }
+    if (k === 'saved') {
+      const s = (ws.saved || []).find((x) => x.id === id);
+      if (!s) return;
+      const at = openOf(s, openPages(ws));
+      if (other) {
+        const sec = lastSection(other);
+        if (!sec) { toast('could not move the page: notes.js, which keeps the sections, did not load', 6000); return; }
+        ws.saved.splice(ws.saved.indexOf(s), 1);
+        s.section = sec;
+        savedOf(other).push(s);
+        if (at) moveWindow(ws, at.w, other);
+        else { render(); save(); }
+        savedChanged();
+        return;
+      }
+      /* filed in a section of the space it goes to; its window goes with it when open */
+      const zone = zoneId && zoneById(ws, zoneId) ? zoneId : '';
+      if (secSpace(ws, noteById(ws, s.section)) !== zone) {
+        const sec = lastSection(ws, zone);
+        if (sec) { s.section = sec; s.at = Date.now(); }
+      }
+      if (at) moveToSpace(ws, at.w, zone || null);
+      else { render(); save(); }
+      savedChanged();
+      return;
+    }
+    if (k === 'note') {
+      const n = noteById(ws, id);
+      const w = ws.windows.find((x) => x.noteId === id);
+      if (!n) return;
+      if (other && !w) {
+        ws.notes.splice(ws.notes.indexOf(n), 1);
+        delete n.parent;
+        other.notes.unshift(n);
+        render();
+        save();
+        return;
+      }
+      const v = w || openNote(ws, id);
+      if (v) { if (other) moveWindow(ws, v, other); else moveToSpace(ws, v, zoneId); }
+      return;
+    }
+    const w = findWin(ws, id);
+    if (!w) return;
+    if (other) moveWindow(ws, w, other);
+    else moveToSpace(ws, w, zoneId);
+  }
+  function deleteNote(ws, id) {
+    const d = NOTES().deleteNote(ws, id);
+    if (d) toast(`deleted ${d.title}`, 6000, { label: 'undo', run: d.undo });
+  }
+  /* The label of a row, ready to rename, in the sidebar the rename was asked from (a double-click or a row's menu there),
+     else the tree: a rename still open is ended first, since ending it redraws the list. */
+  let renameIn = null;
+  function freshLabel(...acts) {
+    if (A.renaming) A.renaming.finish(true);
+    render();
+    const sel = acts.map((a) => `.tr[data-act="${CSS.escape(a)}"] .l`).join(', ');
+    return (renameIn === rlist && rlist && rightOut() && rlist.querySelector(sel)) || sblist.querySelector(sel);
+  }
+  function renameSectionRow(ws, id) {
+    const f = noteById(ws, id);
+    const label = freshLabel(`folder|${id}`, `sec|${id}`);
+    if (!f || !label) return;
+    renameInline(label, f.title, (v) => {
+      if (v && v !== f.title) { NOTES().renameSection(ws, id, v); savedChanged(); }
+      render();
+    }, 'row');
+  }
+  /* A sub-workspace's own folder (files.js keeps the rules): the Mac's picker, or on the VM typed in place in its
+     heading, starting from the folder in use. */
+  function zoneFolder(ws, zid) {
+    const F = window.FlowFiles;
+    if (!ws.host) { F.pickFolder(ws, zid); return; }
+    const label = freshLabel(`zone|${zid}`);
+    if (label) renameInline(label, F.folderOf(ws, zid), (v) => { if (v !== null) F.setFolder(ws, zid, v); render(); }, 'row');
+  }
+  function renameZoneRow(ws, zid) {
+    const label = freshLabel(`zone|${zid}`);
+    if (label) renameZone(ws, zid, label);
+  }
+  /* The owner's name for a page; an empty name gives the page its own title back. */
+  function renamePageRow(ws, act) {
+    const pg = pageOf(ws, act);
+    if (!pg || !NOTES() || !NOTES().renamePage || !NOTES().key(pg.url)) return;
+    const label = freshLabel(act);
+    if (!label) return;
+    const shown = label.textContent;
+    renameInline(label, shown, (v) => {
+      if (v !== null && v !== shown) NOTES().renamePage(pg.url, v, pg.title);
+      render();
+    }, 'row');
+  }
+  function renameNoteRow(ws, id) {
+    const n = noteById(ws, id);
+    if (!n || !NOTES() || !NOTES().renameNote) return;
+    const label = freshLabel(`note|${id}`);
+    if (!label) return;
+    const shown = label.textContent;
+    renameInline(label, shown, (v) => {
+      if (v !== null && v !== shown) NOTES().renameNote(ws, id, v);
+      render();
+    }, 'row');
+  }
