@@ -1150,3 +1150,577 @@
       render();
     }, 'row');
   }
+  /* A workspace's row: its name typed in place, its menu, deleting it through app.js's closeWorkspace (to the trash once
+     FlowTrash is in, which keeps ⌘Z for it there). */
+  function renameWsRow(ws) {
+    const label = freshLabel(`ws|${ws.id}`);
+    if (!label) return;
+    if (A.renameNode) A.renameNode(ws, label);
+  }
+  function removeWs(ws) {
+    if (A.closeWorkspace) A.closeWorkspace(ws);
+  }
+  function wsRowMenu(e, ws) {
+    if (!A.wsMenu) return;
+    const T = window.FlowTrash;
+    const more = [
+      ...(A.arrangeItems ? [{ label: 'arrange', hint: '', items: A.arrangeItems(ws) }] : []),
+      ...(nests() ? [{ label: 'new workspace inside', hint: '', run: () => A.addChild(ws) }]
+        : A.addZone && !SOLO ? [{ label: 'new sub-workspace', hint: '', run: () => { goNode(ws); perform('newzone|', A.WS.indexOf(ws)); } }] : []),
+      ...(SOLO ? [] : [{ label: 'open in its own window', hint: '', run: () => popOut(ws.id) }]),
+    ];
+    A.wsMenu(e, ws, { more, rename: () => renameWsRow(ws), archive: T && T.archive && !SOLO ? () => T.archive(ws) : null, remove: () => removeWs(ws) });
+  }
+  /* A page or a note dropped on "+ new section" gets a new section with it inside, named in place. */
+  function intoSection(ws, what, target, zone = '') {
+    const [k, id, ti] = what.split('|');
+    if (k === 'note') {
+      if (target === '+') { renameSectionRow(ws, NOTES().newSection(ws, withZone({ holds: 'note', item: id }, zone)).id); return; }
+      NOTES().move(ws, id, target || null);
+      return;
+    }
+    const sec = target === '+' ? NOTES().newSection(ws, withZone({ holds: 'page' }, zone)).id : target;
+    if (k === 'saved') moveSaved(ws, id, sec);
+    else {
+      const p = openPages(ws).find((x) => x.w.id === id && x.i === +(ti || 0));
+      if (p) savePage(ws, p.url, p.title, sec);
+    }
+    if (target === '+') renameSectionRow(ws, sec);
+  }
+  /* ---------- right-click menus ---------- */
+  function zoneItems(ws, what, from) {
+    if (SOLO) return [];
+    return [
+      ...(ws.zones || []).filter((zn) => zn !== from).map((zn) => ({ label: `move to ${zn.name}`, hint: '', run: () => moveTo(ws, what, zn.id) })),
+      ...(from ? [{ label: 'move to the main workspace', hint: '', run: () => moveTo(ws, what, null) }] : []),
+    ];
+  }
+  function sectionItems(ws, what, holds, current, verb, zone = '') {
+    if (!NOTES()) return [];
+    return [
+      ...NOTES().sections(ws, holds).filter((f) => f.id !== current && secSpace(ws, f) === zone).map((f) => ({ label: `${verb} ${f.title}`, hint: '', run: () => intoSection(ws, what, f.id) })),
+      { label: `${verb} a new section`, hint: '', run: () => intoSection(ws, what, '+', zone) },
+    ];
+  }
+  const zoneIdOf = (ws, w) => { const zn = w ? spaceOf(ws, w) : null; return zn ? zn.id : ''; };
+  function rowItems(ws, k, id, rest) {
+    if (k === 'files') return window.FlowFiles.menu(ws, `files|${id}`);
+    if (k === 'zone' && !id) return [...(SOLO || !A.addZone ? [] : [{ label: 'new sub-workspace', hint: '', run: () => perform('newzone|', A.WS.indexOf(ws)) }]), ...A.arrangeItems(ws, null)];
+    if (k === 'zone') return SOLO || !A.removeZone ? A.arrangeItems(ws, id) : [
+      /* one inside it, where the workspace's spaces nest (app.js spaces) */
+      ...(A.spaces && A.addZone ? [{ label: 'new sub-workspace', hint: '', run: () => perform(`newzone|${id}`, A.WS.indexOf(ws)) }] : []),
+      { label: 'rename', hint: '', run: () => renameZoneRow(ws, id) },
+      ...(window.FlowFiles && window.FlowFiles.pickFolder ? [{ label: 'folder', hint: window.FlowFiles.folderOf(ws, id), run: () => zoneFolder(ws, id) }] : []),
+      { label: 'remove', hint: '', run: () => A.removeZone(ws, id) },
+      ...A.arrangeItems(ws, id),
+    ];
+    if (k === 'folder' || k === 'sec') {
+      const f = noteById(ws, id);
+      if (!f || !NOTES()) return [];
+      const empty = !ws.notes.some((n) => n.parent === id) && !(ws.saved || []).some((s) => s.section === id);
+      const sz = secSpace(ws, f);
+      return [
+        { label: 'rename', hint: '', run: () => renameSectionRow(ws, id) },
+        ...(NOTES().moveSection ? zoneItems(ws, `${k}|${id}`, sz ? zoneById(ws, sz) : null) : []),
+        ...(empty ? [{ label: 'remove', hint: '', run: () => NOTES().removeSection(ws, id) }] : []),
+      ];
+    }
+    if (k === 'note') {
+      const n = noteById(ws, id);
+      if (!n) return [];
+      const w = ws.windows.find((x) => x.noteId === id);
+      if (n.kind === 'page') return NOTES() ? [{ label: 'delete', hint: '', run: () => deleteNote(ws, id) }] : [];
+      return [
+        ...sectionItems(ws, `note|${id}`, 'note', n.parent, 'move to', n.parent ? secSpace(ws, noteById(ws, n.parent)) : zoneIdOf(ws, w)),
+        ...(n.parent ? [{ label: 'move out of its section', hint: '', run: () => intoSection(ws, `note|${id}`, '') }] : []),
+        ...zoneItems(ws, `note|${id}`, w ? spaceOf(ws, w) : null),
+        w ? { label: 'close', hint: '', run: () => closeWin(ws, w) } : NOTES() ? { label: 'delete', hint: '', run: () => deleteNote(ws, id) } : null,
+      ].filter(Boolean);
+    }
+    if (k === 'saved') {
+      const s = (ws.saved || []).find((x) => x.id === id);
+      if (!s) return [];
+      const at = openOf(s, openPages(ws));
+      return [
+        ...sectionItems(ws, `saved|${id}`, 'page', s.section, 'move to', secSpace(ws, noteById(ws, s.section))),
+        ...zoneItems(ws, `saved|${id}`, at ? at.zone : null),
+        ...(at ? [{ label: 'close', hint: '', run: () => closeTab(ws, at.w, at.i) }] : []),
+        { label: 'remove from saved', hint: '', run: () => removeSaved(ws, id) },
+      ];
+    }
+    if (k === 'tab') {
+      const w = findWin(ws, id);
+      const p = w && openPages(ws).find((x) => x.w === w && x.i === +(rest || 0));
+      if (!p) return [];
+      return [
+        ...(normUrl(p.url) ? sectionItems(ws, `page|${w.id}|${p.i}`, 'page', null, 'save to', zoneIdOf(ws, w)) : []),
+        ...zoneItems(ws, `win|${w.id}`, spaceOf(ws, w)),
+        { label: 'close', hint: '', run: () => closeTab(ws, w, p.i) },
+      ];
+    }
+    const w = k === 'win' ? findWin(ws, id) : k === 'reopen' ? ws.closed.find((x) => x.id === id) : null;
+    if (!w || !isTerm(w)) return [];
+    return [...agentItems(ws, w), ...zoneItems(ws, k === 'win' ? `win|${w.id}` : `closed|${w.id}`, spaceOf(ws, w))];
+  }
+  /* A window's menu is its row's: one menu per tool, on the window and in the sidebar. */
+  function windowItems(ws, w) {
+    if (isTerm(w)) return rowItems(ws, 'win', w.id);
+    if (w.type === 'note') return rowItems(ws, 'note', w.noteId);
+    if (w.type === 'page') {
+      /* the row the sidebar shows for its shown tab: the saved row when that page is saved */
+      const i = w.tab || 0;
+      const p = openPages(ws).find((x) => x.w === w && x.i === i);
+      const s = p && findSaved(ws, p.url);
+      return s ? rowItems(ws, 'saved', s.id) : rowItems(ws, 'tab', w.id, String(i));
+    }
+    return [];
+  }
+  /* A sidebar row's menu; an older session from ⌘K has its own. */
+  function rowCtx(e) {
+    const srow = e.target.closest('.srow');
+    if (srow) {
+      const s = foundById(srow.dataset.sess);
+      if (!s) return;
+      const on = runningOf(s.running);
+      const at = flowWinOf(on);
+      showMenu(e, s.resumable === false ? [{ label: 'copy session id', hint: `${s.id.slice(0, 8)}…`, run: () => copyText(s.id) }] : [
+        at ? { label: 'go to it', hint: at.ws.name, run: () => openFound(s.id) } : { label: 'open here', hint: A.WS[A.cur] ? A.WS[A.cur].name : '', run: () => openFound(s.id) },
+        { label: 'fork here', hint: '', run: () => forkSession({ sessionId: s.id, cwd: tilde(s.cwd), title: s.title || 'that session' }) },
+        { label: 'copy resume command', hint: `${s.id.slice(0, 8)}…`, run: () => copyResume({ cwd: tilde(s.cwd), sessionId: s.id }) },
+      ].filter(Boolean));
+      return;
+    }
+    const row = e.target.closest('.tr[data-act]');
+    if (!row) return;
+    const [k, id, rest] = row.dataset.act.split('|');
+    const ws = wsAt(row);
+    if (!ws) return;
+    if (k === 'ws') { wsRowMenu(e, ws); return; }
+    showMenu(e, rowItems(ws, k, id, rest));
+  }
+
+  /* A workspace's row dropped before, after or into another's: moveNode with the place among the siblings it lands
+     in, counted without it. */
+  function dropWorkspace(ws, to, how) {
+    if (!ws || !to || !A.moveNode) return;
+    const parent = how === 'into' ? to : parentOf(to);
+    const sibs = (parent ? kidsOf(parent) : tops()).filter((x) => x !== ws);
+    const index = how === 'into' ? sibs.length : sibs.indexOf(to) + (how === 'after' ? 1 : 0);
+    if (how === 'into') { const ui = A.ui; ui.open = [...new Set([...(ui.open || []), wsKey(to)])]; }
+    A.moveNode(ws, parent ? parent.id : null, index);
+  }
+  /* ---------- the sidebars' own input: clicks, ×, renames, drags, the hover card. The tree (left) and the right
+     sidebar's list take the same input; a row can be dragged from either onto the other. ---------- */
+  /* The click comes in the same task as the release, so nothing can redraw in between; a redraw held back during the
+     press happens after the click. */
+  function release() {
+    if (!pressed) return;
+    pressed = false;
+    if (held) { held = false; setTimeout(render, 0); }
+  }
+  /* The row the first click of a double-click was on: when the list changed under the pointer before the second click
+     (a ⌘K result opened, and the search cleared), the second click lands on another row and does nothing. */
+  let firstAt = '';
+  const rowAt = (e) => { const tr = e.target.closest('.tr'); return !tr ? '' : tr.dataset.act || (tr.dataset.sess ? `sess|${tr.dataset.sess}` : ''); };
+  /* A row of the right sidebar, clicked: what it stands for, and the keys go with it (a window gets them), as the
+     per-workspace sidebar always did; the tree's rows keep the keys in the tree for the arrows (pickResult). */
+  function pickHere(tr) {
+    const wi = A.WS.indexOf(wsAt(tr));
+    if (wi >= 0) perform(tr.dataset.act, wi, false);
+  }
+  /* Notes go onto note sections, pages (open or saved) onto page sections, anything onto a sub-workspace or a pill. */
+  const fits = (what, drop) => {
+    const k = what.split('|')[0], d = drop.split('|')[0];
+    if (k === 'ws') return d === 'ws';
+    return d === 'zone' ? !SOLO : !NOTES() ? false : d === 'note' ? k === 'note' : d === 'page' ? k === 'page' || k === 'saved' : false;
+  };
+  /* the space a dragged tool is in now ('' for the main space) */
+  const curSpaceOf = (ws, what) => {
+    const [k, id] = what.split('|');
+    const w = k === 'closed' ? ws.closed.find((x) => x.id === id) : k === 'note' ? ws.windows.find((x) => x.noteId === id) : k === 'saved' ? null : findWin(ws, id);
+    return w ? zoneIdOf(ws, w) : '';
+  };
+  /* A workspace's row takes another workspace's row (before it, after it, or into it when workspaces nest), and any
+     tool row, from either sidebar: from another workspace it goes there, from its own to its main space. */
+  const wsDrop = (t, e) => {
+    const to = byId(t.dataset.wsid), k = dragItem.what.split('|')[0];
+    if (!to) return null;
+    if (k === 'ws') {
+      const ws = byId(dragItem.what.slice(3));
+      if (!ws || ws === to) return null;
+      for (let p = to; p; p = parentOf(p)) if (p === ws) return null;
+      const r = t.getBoundingClientRect(), f = (e.clientY - r.top) / Math.max(1, r.height);
+      return { t, how: nests() ? (f < 0.28 ? 'before' : f > 0.72 ? 'after' : 'into') : f < 0.5 ? 'before' : 'after' };
+    }
+    if (k === 'sec' || k === 'folder') return null;
+    const from = byId(dragItem.ws);
+    if (from === to && !curSpaceOf(from, dragItem.what)) return null;
+    return { t, how: 'into' };
+  };
+  /* a dragged text selection starts its drag on a text node */
+  const elOf = (e) => (e.target.nodeType === 1 ? e.target : e.target.parentElement);
+  const target = (e) => {
+    const t = elOf(e) && elOf(e).closest('[data-drop]');
+    if (!t || !dragItem) return null;
+    if (t.dataset.drop.startsWith('ws|')) return SOLO ? null : wsDrop(t, e);
+    if (dragItem.what.startsWith('ws|') || t.dataset.ws !== dragItem.ws || !wsAt(t) || !fits(dragItem.what, t.dataset.drop)) return null;
+    /* the notes outside a section only take a note that is in one */
+    if (t.dataset.drop === 'note|') { const n = noteById(wsAt(t), dragItem.what.split('|')[1]); if (!n || !n.parent) return null; }
+    return t;
+  };
+  const LIT = '.drop, .drop-before, .drop-after';
+  const unlight = (keep) => lists().forEach((l) => l.querySelectorAll(LIT).forEach((y) => { if (!keep.includes(y)) y.classList.remove('drop', 'area', 'drop-before', 'drop-after'); }));
+  /* the notes outside a section light up together, as the one place a note leaves its section */
+  const litFor = (t) => (!t ? [] : t.dataset.drop === 'note|' ? [...(inList(t) || sblist).querySelectorAll(`.tr[data-drop="note|"][data-ws="${CSS.escape(t.dataset.ws)}"]`)] : [t]);
+  const clearDrop = () => {
+    lists().forEach((l) => l.classList.remove('drag-note', 'drag-page', 'drag-any', 'drag-ws'));
+    unlight([]);
+    spacesEl.querySelectorAll('.drop').forEach((x) => x.classList.remove('drop'));
+  };
+
+  function wire() {
+    touched.observe(sblist, { subtree: true, childList: true, attributes: true, characterData: true });
+    sblist.addEventListener('keydown', listKey);
+    /* a press on a row keeps the keys in the list (its click shows the row); on a group heading or empty space too */
+    sblist.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || (A.renaming && A.renaming.el.contains(e.target)) || e.target.closest('[contenteditable], input')) return;
+      if (e.detail > 1) return;
+      keysToList();
+    });
+    sblist.addEventListener('mouseover', (e) => {
+      const row = e.target.closest('.wsr');
+      if (row === wsCardRow) return;
+      wsCardRow = row;
+      hideWsCard();
+      if (row && !dragItem && !SOLO) wsCardTimer = setTimeout(() => showWsCard(row), 450);
+    });
+    sblist.addEventListener('mouseleave', () => { wsCardRow = null; hideWsCard(); });
+    ['pointerdown', 'wheel', 'dragstart'].forEach((t) => sblist.addEventListener(t, () => { wsCardRow = null; hideWsCard(); }, true));
+    window.addEventListener('shell:left', (e) => { if (!e.detail.shown) { wsCardRow = null; hideWsCard(); hideCard(); } });
+    window.addEventListener('shell:right', (e) => { if (!e.detail.open) { cardRow = null; hideCard(); } });
+    window.addEventListener('flow:trash', () => render());
+    if (window.FlowTrash && window.FlowTrash.mount) window.FlowTrash.mount(document.getElementById('sbtrash'));
+    q.addEventListener('input', () => {
+      sessAll = false;
+      picked = '';
+      if (ASK()) ASK().typed(q.value);
+      findSessions(q.value.trim().toLowerCase());
+      render();
+    });
+    q.addEventListener('keydown', (e) => {
+      if (ASK() && ASK().key(e)) return;
+      if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey || !q.value.trim() || !['ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) return;
+      e.preventDefault();
+      if (e.key === 'Enter') { pickResult(markPick(), e.timeStamp); return; }
+      const list = [...sblist.querySelectorAll('.tr[data-act], .srow')];
+      const at = list.findIndex((x) => x.classList.contains('sel'));
+      const to = list[Math.min(list.length - 1, Math.max(0, at + (e.key === 'ArrowDown' ? 1 : -1)))];
+      if (!to) return;
+      picked = rowKey(to);
+      markPick();
+      touched.takeRecords();
+      to.scrollIntoView({ block: 'nearest' });
+    });
+    document.addEventListener('dragend', release, true);
+    document.addEventListener('pointerup', release, true);
+    document.addEventListener('pointercancel', release, true);
+    /* a release outside the window never arrives: the next move with no button down, or leaving the window, ends it */
+    document.addEventListener('pointermove', (e) => { if (pressed && !e.buttons) release(); }, true);
+    window.addEventListener('blur', release);
+
+    /* A window dragged by its title bar (app.js calls these on each move and at the release): a page window's shown page
+       or a note window's note lights up the section or heading that takes it once app.js has armed it (the pointer
+       rested there), as its row would, and is filed there when let go; the window itself stays where it was let go. The
+       headings' "+ new section" shows as soon as the pointer is over a list. Workspace rows, chips and pills stay
+       app.js's. */
+    let winDrag = null;
+    windowDrag = (ws, w, el, armed = true) => {
+      if (!winDrag) {
+        const p = w.type === 'page' ? openPages(ws).find((x) => x.w === w && x.i === (w.tab || 0)) : null;
+        const what = w.type === 'note' && w.noteId ? `note|${w.noteId}` : p && !blank(p) && !fileTab(p) ? `page|${w.id}|${p.i}` : '';
+        winDrag = { ws: ws.id, what, t: null };
+      }
+      const L = el && el.closest ? inList(el) : null;
+      const over = armed && L ? el.closest('[data-drop]') : null;
+      let t = over && winDrag.what && NOTES() && over.dataset.ws === winDrag.ws && !over.dataset.drop.startsWith('zone|') && fits(winDrag.what, over.dataset.drop) ? over : null;
+      if (t && t.dataset.drop === 'note|') { const n = noteById(ws, winDrag.what.split('|')[1]); if (!n || !n.parent) t = null; }
+      if (winDrag.what && NOTES() && L) L.classList.add(winDrag.what.startsWith('note|') ? 'drag-note' : 'drag-page');
+      const lit = litFor(t);
+      lists().forEach((l) => l.querySelectorAll('.drop').forEach((y) => { if (!lit.includes(y)) y.classList.remove('drop', 'area'); }));
+      lit.forEach((y) => y.classList.add('drop', ...(t.dataset.drop === 'note|' ? ['area'] : [])));
+      winDrag.t = t;
+      return !!t;
+    };
+    windowCancel = () => {
+      winDrag = null;
+      clearDrop();
+    };
+    windowDrop = (ws) => {
+      const d = winDrag;
+      winDrag = null;
+      clearDrop();
+      if (!d || !d.t) return false;
+      const drop = d.t.dataset.drop, at = drop.slice(drop.indexOf('|') + 1);
+      if (d.t.classList.contains('grp')) A.ui.closed = A.ui.closed.filter((y) => y !== d.t.dataset.grp);
+      intoSection(ws, d.what, at, d.t.dataset.sp || '');
+      return true;
+    };
+    nativeDragEnd = () => {
+      A.setDragSession(null);
+      if (window.FlowFiles) window.FlowFiles.dragEnd();
+      viewport.classList.remove('drop');
+      /* a drop handled here changed the list while app.js still counted the drag on (it ends it a task later): draw now */
+      dragItem = null;
+      clearDrop();
+      render();
+    };
+    /* A pill takes any row: another workspace's pill moves it there, this workspace's pill to its main space. */
+    const pillAt = (e) => (dragItem && !SOLO && !/^(sec|folder|ws)\|/.test(dragItem.what) ? e.target.closest('#spaces .sp[data-wsid]') : null);
+    spacesEl.addEventListener('dragover', (e) => {
+      const p = pillAt(e);
+      spacesEl.querySelectorAll('.sp.drop').forEach((y) => { if (y !== p) y.classList.remove('drop'); });
+      if (!p) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      p.classList.add('drop');
+    });
+    spacesEl.addEventListener('dragleave', (e) => { if (!spacesEl.contains(e.relatedTarget)) spacesEl.querySelectorAll('.sp.drop').forEach((y) => y.classList.remove('drop')); });
+    spacesEl.addEventListener('drop', (e) => {
+      const p = pillAt(e);
+      if (!p) return;
+      e.preventDefault();
+      const ws = byId(dragItem.ws), to = byId(p.dataset.wsid), what = dragItem.what;
+      dragItem = null;
+      clearDrop();
+      if (ws && to) moveTo(ws, what, null, to);
+    });
+    wireList(sblist);
+  }
+
+  /* What both lists take: clicks on rows and their ×, group headings, renames, menus, the page card, drags and drops. */
+  function wireList(list) {
+    const tree = list === sblist;
+    /* a rename asked for from this list (a double-click, a row's menu, a "+") is typed in this list */
+    list.addEventListener('mousedown', () => { renameIn = list; }, true);
+    list.addEventListener('pointerdown', () => { pressed = true; }, true);
+    /* a press that starts a drag is no click: the drag holds the list itself (dragItem) and ends without a pointerup */
+    list.addEventListener('dragstart', release, true);
+    /* A double-click's second press never moves the keys: they stay where its first click put them, until the rename
+       the double-click starts takes them (a word can still be picked inside a name being typed). */
+    list.addEventListener('mousedown', (e) => { if (e.detail > 1 && !(A.renaming && A.renaming.el.contains(e.target))) e.preventDefault(); });
+    list.addEventListener('click', (e) => {
+      if (A.renaming && A.renaming.el.contains(e.target)) return;
+      const tr = e.target.closest('.tr');
+      const at = rowAt(e);
+      /* and its second click never acts again: the first one went there, and the double-click renames */
+      if (e.detail > 1) return;
+      firstAt = at;
+      const ws = tr && wsAt(tr);
+      const x = e.target.closest('[data-delws], [data-popws], [data-end], [data-detach], [data-close], [data-del], [data-unsave], [data-zpop], [data-delpage]');
+      if (x && ws) {
+        e.stopPropagation();
+        const d = x.dataset;
+        if (d.delws) removeWs(ws);
+        else if (d.popws) popOut(ws.id);
+        else if (d.end) endAgent(ws, d.end);
+        else if (d.detach) { const w = findWin(ws, d.detach); if (w) closeWin(ws, w); }
+        else if (d.close) {
+          const [wid, ti] = d.close.split('|');
+          const w = findWin(ws, wid);
+          if (w) closeTab(ws, w, +ti);
+        } else if (d.del) deleteNote(ws, d.del);
+        else if (d.delpage) deletePage(d.delpage);
+        else if (d.unsave) removeSaved(ws, d.unsave);
+        else popOut(ws.id, d.zpop);
+        return;
+      }
+      if (e.target.closest('[data-more]')) { sessAll = true; findSessions(q.value.trim().toLowerCase()); return; }
+      const mk = e.target.closest('[data-make]');
+      if (mk) {
+        const gk = mk.closest('.grp').dataset.grp;
+        A.ui.closed = A.ui.closed.filter((y) => y !== gk);
+        const wi = A.WS.indexOf(wsAt(mk.closest('.grp')));
+        if (wi >= 0) perform(mk.dataset.make, wi);
+        return;
+      }
+      const g = e.target.closest('.grp');
+      if (g) { const k = g.dataset.grp, ui = A.ui; ui.closed = ui.closed.includes(k) ? ui.closed.filter((y) => y !== k) : [...ui.closed, k]; render(); save(); return; }
+      const s = e.target.closest('.srow');
+      if (s) { pickResult(s); return; }
+      const tg = e.target.closest('[data-tog]');
+      if (tg) { toggleKey(tg.dataset.tog, tg.dataset.down === '1'); return; }
+      if (tr) { if (tree) pickResult(tr); else pickHere(tr); }
+    });
+    list.addEventListener('contextmenu', rowCtx);
+    list.addEventListener('dblclick', (e) => {
+      const row = e.target.closest('.tr[data-act]');
+      if (!row || (tree && q.value.trim()) || (A.renaming && A.renaming.el.contains(e.target)) || row.dataset.act !== firstAt) return;
+      const [k, id] = row.dataset.act.split('|');
+      const ws = wsAt(row);
+      if (!ws) return;
+      if (k === 'ws') { renameWsRow(ws); return; }
+      if (k === 'zone') { renameZoneRow(ws, id); return; }
+      if (k === 'sec' || k === 'folder') {
+        if (!NOTES()) return;
+        toggleKey(`${ws.id}:f:${id}`);
+        renameSectionRow(ws, id);
+        return;
+      }
+      if (k === 'note') { renameNoteRow(ws, id); return; }
+      if (k === 'tab' || k === 'saved') { renamePageRow(ws, row.dataset.act); return; }
+      if (k !== 'win' && k !== 'reopen') return;
+      const w = findWin(ws, id) || ws.closed.find((x) => x.id === id);
+      if (!w || !isTerm(w)) return;
+      const label = freshLabel(`win|${id}`, `reopen|${id}`);
+      if (label) renameAgent(ws, w, label);
+    });
+    list.addEventListener('mouseover', (e) => {
+      /* the group heading of what the pointer is over: its "+" shows */
+      const hov = e.target.closest('.tr, .grp');
+      let gEl = hov && hov.classList.contains('grp') ? hov : null;
+      for (let x = hov && !gEl && !hov.classList.contains('sph') ? hov.previousElementSibling : null; x && !gEl; x = x.previousElementSibling) {
+        if (x.classList.contains('sph')) break;
+        if (x.classList.contains('grp')) gEl = x;
+      }
+      list.querySelectorAll('.grp.over').forEach((x) => { if (x !== gEl) x.classList.remove('over'); });
+      if (gEl && !gEl.classList.contains('over')) gEl.classList.add('over');
+      const row = e.target.closest('.tr[data-act^="saved|"], .tr[data-act^="tab|"], .tr[data-act^="rec|"]');
+      if (row === cardRow) return;
+      cardRow = row;
+      hideCard();
+      if (row && !dragItem) cardTimer = setTimeout(() => showCard(row), 450);
+    });
+    list.addEventListener('mouseleave', () => { list.querySelectorAll('.grp.over').forEach((x) => x.classList.remove('over')); cardRow = null; hideCard(); });
+    ['pointerdown', 'wheel', 'dragstart'].forEach((t) => list.addEventListener(t, () => { cardRow = null; hideCard(); }, true));
+
+    list.addEventListener('dragstart', (e) => {
+      const from = elOf(e);
+      const d = from && from.closest('[data-drag]');
+      if (d && d.dataset.drag.startsWith('files|')) { window.FlowFiles.dragStart(e, d.dataset.drag); return; }
+      if (d && d.dataset.drag.startsWith('ws|')) {
+        dragItem = { ws: d.dataset.ws, what: d.dataset.drag };
+        e.dataTransfer.setData('text/plain', `workspace:${d.dataset.i}`);
+        e.dataTransfer.effectAllowed = 'move';
+        setTimeout(() => { if (dragItem) lists().forEach((l) => l.classList.add('drag-ws')); }, 0);
+        return;
+      }
+      if (d) {
+        dragItem = { ws: d.dataset.ws, what: d.dataset.drag };
+        e.dataTransfer.setData('text/plain', `sidebar:${d.dataset.drag}`);
+        e.dataTransfer.effectAllowed = 'move';
+        /* "+ new section" shows in the group the dragged row can be filed in, "+ new sub-workspace" for any row; after
+           the drag has its image */
+        const k = d.dataset.drag.split('|')[0];
+        const cls = ['drag-any', ...(!NOTES() ? [] : k === 'note' ? ['drag-note'] : k === 'page' || k === 'saved' ? ['drag-page'] : [])];
+        setTimeout(() => { if (dragItem) lists().forEach((l) => l.classList.add(...cls)); }, 0);
+        return;
+      }
+      const s = from && from.closest('.srow');
+      if (!s) return;
+      A.setDragSession(s.dataset.sess);
+      e.dataTransfer.setData('text/plain', 'session:' + s.dataset.sess);
+      e.dataTransfer.effectAllowed = 'copy';
+    });
+    /* a workspace's row let go outside the window opens it in a window of its own, as its pill did */
+    list.addEventListener('dragend', (e) => {
+      const d = elOf(e) && elOf(e).closest('.wsr[data-drag]');
+      if (!d || SOLO) return;
+      const out = e.screenX < window.screenX || e.screenX > window.screenX + window.outerWidth || e.screenY < window.screenY || e.screenY > window.screenY + window.outerHeight;
+      if (out && e.dataTransfer.dropEffect === 'none') popOut(d.dataset.wsid);
+    }, true);
+    list.addEventListener('dragend', () => nativeDragEnd());
+    list.addEventListener('dragover', (e) => {
+      const hit = target(e);
+      if (hit && hit.how) {
+        unlight([hit.t]);
+        hit.t.classList.remove('drop', 'drop-before', 'drop-after');
+        hit.t.classList.add(hit.how === 'into' ? 'drop' : `drop-${hit.how}`);
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        return;
+      }
+      const t = hit;
+      const lit = litFor(t);
+      lists().forEach((l) => l.querySelectorAll('.drop').forEach((y) => { if (!lit.includes(y)) y.classList.remove('drop', 'area'); }));
+      if (!t) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      lit.forEach((y) => y.classList.add('drop', ...(t.dataset.drop === 'note|' ? ['area'] : [])));
+    });
+    list.addEventListener('drop', (e) => {
+      const hit = target(e);
+      if (hit && hit.how) {
+        e.preventDefault();
+        const what = dragItem.what, from = byId(dragItem.ws), to = byId(hit.t.dataset.wsid);
+        dragItem = null;
+        clearDrop();
+        if (what.startsWith('ws|')) dropWorkspace(byId(what.slice(3)), to, hit.how);
+        else if (from && to) moveTo(from, what, null, to === from ? null : to);
+        render();
+        return;
+      }
+      const t = hit;
+      if (!t) return;
+      e.preventDefault();
+      const ws = wsAt(t), what = dragItem.what;
+      const drop = t.dataset.drop, kind = drop.slice(0, drop.indexOf('|')), at = drop.slice(drop.indexOf('|') + 1);
+      dragItem = null;
+      clearDrop();
+      /* a heading's drop makes a new one there: its group opens so the new one can be named */
+      if (t.classList.contains('grp')) A.ui.closed = A.ui.closed.filter((y) => y !== t.dataset.grp);
+      if (kind === 'zone' && at === '+') {
+        const zn = A.addZone(ws);
+        if (zn) { moveTo(ws, what, zn.id); renameZoneRow(ws, zn.id); }
+      } else if (kind === 'zone') moveTo(ws, what, at || null);
+      else intoSection(ws, what, at, t.dataset.sp || '');
+    });
+  }
+  /* The right sidebar's list (src/shell/right.js): drawn from now on with the tree, and taking the same input. */
+  function attach(el) {
+    if (!A || !el || rlist === el) return;
+    rlist = el;
+    touchedR.observe(el, { subtree: true, childList: true, attributes: true, characterData: true });
+    wireList(el);
+    render();
+  }
+
+  function mount(app) {
+    A = app;
+    ({ esc, hostOf, prettyTitle, tilde, newId, ago, termTitle, isTerm, noteById, zoneById, findWin, locate, zoneOf, curSpace, inSpace } = app);
+    ({ save, go, toast, focusWin, openNote, openPageWin, closeWin, addWindow, reopen, endAgent, popOut, showSpace, moveToSpace } = app);
+    ({ moveWindow, frontWin, freeSpot, renameInline, renameAgent, renameZone, showMenu, agentItems, forkSession, copyResume } = app);
+    ({ copyText, openSessionIds, WIN, SOLO, SOLO_ZONE } = app);
+    ({ sb, sblist, q, spacesEl, viewport } = app.els);
+    /* On the workspace tree (runs/h-tree-api.md) a workspace has one space: no zone has an id, every window is in the
+       space on screen, and a workspace inside one is made with addChild. app.js passes none of the space hooks then. */
+    zoneById = zoneById || (() => null);
+    zoneOf = zoneOf || (() => null);
+    curSpace = curSpace || (() => null);
+    inSpace = inSpace || (() => true);
+    showSpace = showSpace || (() => {});
+    moveToSpace = moveToSpace || (() => {});
+    renameZone = renameZone || (() => {});
+    if (!NOTES()) console.error('notes.js did not load, so the sidebar has no sections (load notes.js before sidebar.js)');
+    wire();
+  }
+
+  window.FlowSidebar = {
+    mount, render, attach, migrate, savedHooks, savedSection, openUrl, openConversation, windowItems, stepTop,
+    /* the window whose row has the keys' cursor while the list has the keys (⌘T then adds a tab to that page) */
+    keysAt: () => {
+      if (!A || document.activeElement !== sblist) return null;
+      const tr = markCursor(), ws = tr && wsAt(tr);
+      if (!ws) return null;
+      const [k, id] = tr.dataset.act.split('|');
+      if (k === 'tab' || k === 'win') return findWin(ws, id) || null;
+      if (k === 'saved') { const s = (ws.saved || []).find((x) => x.id === id), at = s && openOf(s, openPages(ws)); return at ? at.w : null; }
+      return null;
+    },
+    isSaved: (ws, url) => !!findSaved(ws, url),
+    nativeDragEnd: () => nativeDragEnd(),
+    windowDrag: (ws, w, el, armed) => windowDrag(ws, w, el, armed),
+    windowCancel: () => windowCancel(),
+    windowDrop: (ws, w) => windowDrop(ws, w),
+  };
+})();
+
