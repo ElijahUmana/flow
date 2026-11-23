@@ -679,3 +679,684 @@
     /* More workspace at the right with nothing dragged there (owner, Nov 7, 03/1): the space's right end moves one view on
        (ADD) and the view glides over so the new room is in sight. */
     function extendRight(ws) {
+      stopFling();
+      const { vw } = size(), v = view(ws), end = spaceEnd(ws);
+      remember(ws, [], 0, 0);
+      ws.roomRight = end + ADD;
+      sizeCanvas(ws);
+      setView(ws, { ...v, x: Math.max(v.x, ((end + ADD) / 100) * vw - seenW(vw) / v.z) }, true);
+      h.changed(ws);
+    }
+
+    /* ---------- space at a point: cut it out or add it (owner, Nov 7: 02/6, 03/5, 03/9) ---------- */
+    /* "cut out spaces at different points" and "add just a specific amount of space at a certain point", seeing what it
+       does to everything around it. A line across the space (a vertical one at x for axis 'x', a horizontal one at y for
+       'y'): the windows entirely past it move together, by the same amount, as room() moves them, so their arrangement
+       is kept; the rest never moves. Cutting stops where a moving window would come closer than the usual gap to one
+       that stays level with it, or to the space's own start. */
+    function spaceAt(ws, axis, line) {
+      const X = axis === 'x', moving = inWay(ws, axis, line, 1, -Infinity, Infinity, true);
+      const open = moving.filter((w) => ws.windows.includes(w)), stay = here(ws).filter((w) => !moving.includes(w));
+      const a0 = (r) => (X ? r.x : r.y), a1 = (r) => (X ? r.x + r.w : r.y + r.h), b0 = (r) => (X ? r.y : r.x), b1 = (r) => (X ? r.y + r.h : r.x + r.w);
+      let lo = open.length ? -Infinity : 0;
+      open.forEach((m) => {
+        const M = h.geo(m);
+        lo = Math.max(lo, (X ? SIDE : TOP) - a0(M));
+        stay.forEach((s) => { const S = h.geo(s); if (b0(S) < b1(M) - 0.05 && b0(M) < b1(S) - 0.05) lo = Math.max(lo, a1(S) + (X ? GAP_X : GAP_Y) - a0(M)); });
+      });
+      // nothing past a line down the space: what can go is room added at its right end, back to its windows
+      if (!open.length && X) lo = ws.roomRight ? Math.max(100, contentEnd(ws) + SIDE) - ws.roomRight : 0;
+      return { moving, open, lo: Math.min(0, lo) };
+    }
+    /* One step back for ⌘Z: the last change of space, while the windows it moved are still where it left them and no
+       other board action came after it (app.js asks with spaceUndo(t), t its own last step's time). */
+    let lastSpace = null;
+    function remember(ws, moving, dx, dy) {
+      lastSpace = { ws, roomRight: ws.roomRight, moving, dx, dy, at: moving.map((w) => [w.x, w.y]), t: performance.now() };
+    }
+    function spaceUndoReady(after) {
+      const u = lastSpace;
+      return !!u && u.t > (after || -Infinity) && h.current() === u.ws
+        && u.moving.every((w, i) => Math.abs(w.x - u.at[i][0]) < 0.01 && Math.abs(w.y - u.at[i][1]) < 0.01);
+    }
+    function undoSpace(after) {
+      if (!spaceUndoReady(after)) return false;
+      const u = lastSpace;
+      lastSpace = null;
+      stopFling();
+      if (u.roomRight === undefined) delete u.ws.roomRight; else u.ws.roomRight = u.roomRight;
+      if (u.moving.length) h.moveWindows(u.ws, u.moving, -u.dx, -u.dy, true);
+      sizeCanvas(u.ws);
+      h.changed(u.ws);
+      return true;
+    }
+    /* Moves what lies past the line by d % (d < 0 cuts, at most down to spaceAt's lo) and remembers it for ⌘Z; past the
+       last window, added space across is more room at the right. Returns the amount it moved by. */
+    function shiftAt(ws, axis, line, d, slide) {
+      const at = spaceAt(ws, axis, line), X = axis === 'x', by = Math.max(at.lo, d);
+      if (!at.moving.length) {
+        if (!X || Math.abs(by) < 0.01) return 0;
+        remember(ws, [], 0, 0);
+        ws.roomRight = by < 0 ? ws.roomRight + by : Math.max(spaceEnd(ws), line + by);
+        return by;
+      }
+      if (Math.abs(by) < 0.01) return 0;
+      h.moveWindows(ws, at.moving, X ? by : 0, X ? 0 : by, slide);
+      remember(ws, at.moving, X ? by : 0, X ? 0 : by);
+      return by;
+    }
+    /* The empty space at a point (the desktop's right-click), cut out down to the usual gap: the gap across (between
+       windows side by side) where there is one, else the gap down. Returns whether anything moved. */
+    function cutAt(ws, p) {
+      stopFling();
+      const axis = spaceAt(ws, 'x', p.x).lo < -0.05 ? 'x' : spaceAt(ws, 'y', p.y).lo < -0.05 ? 'y' : null;
+      if (!axis || !shiftAt(ws, axis, axis === 'x' ? p.x : p.y, -Infinity, true)) return false;
+      sizeCanvas(ws);
+      h.changed(ws);
+      return true;
+    }
+    const canCut = (ws, p) => spaceAt(ws, 'x', p.x).lo < -0.05 || spaceAt(ws, 'y', p.y).lo < -0.05;
+    /* d % more across the space at p (the desktop's right-click: one view, ADD). */
+    function addAt(ws, p, d) {
+      stopFling();
+      if (!shiftAt(ws, 'x', p.x, d, true)) return false;
+      sizeCanvas(ws);
+      h.changed(ws);
+      return true;
+    }
+    /* Option-drag on bare desktop: the space tool. From the press point, drag right (or down) and space opens there by
+       exactly the amount dragged; drag left (or up) and the space there closes up by that much, down to the usual gap.
+       The windows that will move light up as the drag starts and follow the pointer the whole way; a band over the
+       stretch shows its size in px at actual size, green while adding, red while cutting. The first 4 px pick across or
+       down. Let go: done (⌘Z takes it back); Esc: everything back where it was. */
+    /* Two windows a usual gap apart are all resize grip on screen: an Option-press on a grip is the space tool's. Half a
+       grip lies over its window's edge: a press there puts the line just outside that edge, so the window itself never
+       counts as past it; anywhere else the line is where the press was. */
+    function gapLine(ws, p, axis) {
+      const X = axis === 'x', c = X ? p.x : p.y, o = X ? p.y : p.x;
+      const r = here(ws).map((w) => h.geo(w)).find((g) => (X ? g.x < c && c < g.x + g.w && g.y <= o && o <= g.y + g.h : g.y < c && c < g.y + g.h && g.x <= o && o <= g.x + g.w));
+      if (!r) return c;
+      const a0 = X ? r.x : r.y, a1 = X ? r.x + r.w : r.y + r.h;
+      return c - a0 < a1 - c ? a0 - 0.01 : a1 + 0.01;
+    }
+    function startSpace(e, ws, sec, grip) {
+      if (typeof h.moveWindows !== 'function') return false;
+      e.preventDefault();
+      stopFling();
+      const p = toSpace(ws, e.clientX, e.clientY), z = view(ws).z, sx = e.clientX, sy = e.clientY, { vw, vh } = size();
+      let axis = null, at = null, d = 0, done = false, end0 = 0;
+      const c = h.canvas(ws), band = document.createElement('div'), label = document.createElement('span');
+      band.className = 'spaceband';
+      band.appendChild(label);
+      const lit = (on) => at && at.open.forEach((w) => { const el = c && c.querySelector(`:scope > .win[data-id="${CSS.escape(w.id)}"]`); if (el) el.classList.toggle('spacemove', on); });
+      const paint = () => {
+        // room taken back at the right end is drawn where that room is
+        const X = axis === 'x', line = X && !at.moving.length && d < 0 ? Math.min(p.x, end0) : X ? p.x : p.y, k = X ? vw : vh, v = view(ws);
+        const from = (Math.min(line, line + d) / 100) * k, len = (Math.abs(d) / 100) * k;
+        band.classList.toggle('cut', d < 0);
+        Object.assign(band.style, X
+          ? { left: from + 'px', width: len + 'px', top: v.y + 'px', height: vh / v.z + 'px' }
+          : { left: v.x + 'px', width: vw / v.z + 'px', top: from + 'px', height: len + 'px' });
+        label.style.fontSize = 12 / v.z + 'px';
+        label.textContent = len >= 0.5 ? `${d > 0 ? '+' : '\u2212'}${Math.round(len)} px` : '';
+      };
+      h.busy(true);
+      const move = (ev) => {
+        const dx = ev.clientX - sx, dy = ev.clientY - sy;
+        if (!axis) {
+          if (Math.hypot(dx, dy) < 4) return;
+          axis = Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y';
+          if (grip) p[axis] = gapLine(ws, p, axis);
+          at = spaceAt(ws, axis, axis === 'x' ? p.x : p.y);
+          end0 = spaceEnd(ws);
+          sec.style.cursor = axis === 'x' ? 'col-resize' : 'row-resize';
+          if (c) c.appendChild(band);
+          lit(true);
+        }
+        const X = axis === 'x', want = ((X ? dx : dy) / z / (X ? vw : vh)) * 100;
+        // nothing past a line down the space: adding across is room at the right, cutting takes back room added there
+        const nd = at.moving.length || X ? Math.max(at.lo, want) : 0;
+        if (at.moving.length && Math.abs(nd - d) >= 0.01) h.moveWindows(ws, at.moving, X ? nd - d : 0, X ? 0 : nd - d);
+        d = nd;
+        paint();
+      };
+      const end = (ev, cancel) => {
+        if (done) return;
+        done = true;
+        stop();
+        window.removeEventListener('keydown', esc, true);
+        lit(false);
+        band.remove();
+        sec.style.cursor = '';
+        h.busy(false);
+        const X = axis === 'x';
+        if (cancel || !at || Math.abs(d) < 0.01) {
+          if (at && at.moving.length && d) h.moveWindows(ws, at.moving, X ? -d : 0, X ? 0 : -d, true);
+        } else if (at.moving.length) remember(ws, at.moving, X ? d : 0, X ? 0 : d);
+        else { remember(ws, [], 0, 0); ws.roomRight = d < 0 ? ws.roomRight + d : Math.max(spaceEnd(ws), p.x + d); }
+        sizeCanvas(ws);
+        h.changed(ws);
+      };
+      const esc = (ev) => { if (ev.key !== 'Escape') return; ev.preventDefault(); ev.stopPropagation(); end(null, true); };
+      const stop = follow(e, sec, move, end, end);
+      window.addEventListener('keydown', esc, true);
+      return true;
+    }
+    if (typeof h.moveWindows !== 'function') console.error('app.js does not pass moveWindows, so a double-click at a side of the view adds no room');
+    /* Which side of the view a point is at: 1 right, -1 left, 0 neither (EDGE_HIT px). */
+    function sideOf(x) {
+      const r = vp.getBoundingClientRect();
+      return x >= r.right - EDGE_HIT ? 1 : x <= r.left + EDGE_HIT ? -1 : 0;
+    }
+    /* Is a point in the band along an edge of the bare desktop (EDGE_HIT px, at the bottom under the dock's box too)? A
+       double-click there is the edge's: it never also opens room between two windows. */
+    function inBand(x, y) {
+      const r = vp.getBoundingClientRect(), top = r.top;
+      return x >= r.right - EDGE_HIT || x <= r.left + EDGE_HIT || y >= r.bottom - EDGE_HIT || (y >= top && y <= top + EDGE_HIT);
+    }
+    /* Which edge of the bare desktop a point is at (EDGE_HIT px): left or right first, then the bottom (not under the
+       dock's box: the dock wins there) or the top. */
+    function edgeOf(x, y) {
+      const r = vp.getBoundingClientRect(), top = r.top;
+      const dock = document.getElementById('dock'), d = dock && dock.getBoundingClientRect();
+      if (x >= r.right - EDGE_HIT) return { axis: 'x', side: 1 };
+      if (x <= r.left + EDGE_HIT) return { axis: 'x', side: -1 };
+      if (y >= r.bottom - EDGE_HIT) return d && d.width && x >= d.left && x <= d.right && y >= d.top ? null : { axis: 'y', side: 1 };
+      if (y >= top && y <= top + EDGE_HIT) return { axis: 'y', side: -1 };
+      return null;
+    }
+    vp.addEventListener('dblclick', (e) => {
+      const ws = h.current(), sec = e.target.closest && e.target.closest('.ws');
+      if (!ws || !sec || sec.dataset.id !== ws.id || (e.target.closest('.win, .away') && !e.target.closest('.win .rz')) || typeof h.moveWindows !== 'function') return;
+      if (!press || Math.hypot(e.clientX - press.x, e.clientY - press.y) > 6) return;
+      const at = edgeOf(e.clientX, e.clientY);
+      if (at) addRoom(ws, at.axis, at.side);
+    });
+
+    /* ---------- room between windows (owner, 22:50) ---------- */
+    /* The two windows a point of bare desktop lies between, one of them at least partly in view: side by side (axis
+       'x': the room opens between them and the right one makes way) or one above the other ('y': the lower one makes
+       way). With both, the narrower gap on screen. */
+    function between(ws, p) {
+      const vr = visible(ws), { vw, vh } = size(), list = here(ws).map((w) => ({ w, r: h.geo(w) }));
+      const seen = (r) => r.x < vr.x + vr.w && r.x + r.w > vr.x && r.y < vr.y + vr.h && r.y + r.h > vr.y;
+      const best = (arr, f) => arr.reduce((b, o) => (!b || f(o) < f(b) ? o : b), null);
+      const row = list.filter((o) => o.r.y <= p.y && p.y <= o.r.y + o.r.h), col = list.filter((o) => o.r.x <= p.x && p.x <= o.r.x + o.r.w);
+      const L = best(row.filter((o) => o.r.x + o.r.w <= p.x + 0.05), (o) => -(o.r.x + o.r.w)), R = best(row.filter((o) => o.r.x >= p.x - 0.05), (o) => o.r.x);
+      const U = best(col.filter((o) => o.r.y + o.r.h <= p.y + 0.05), (o) => -(o.r.y + o.r.h)), D = best(col.filter((o) => o.r.y >= p.y - 0.05), (o) => o.r.y);
+      const gx = L && R && (seen(L.r) || seen(R.r)) ? R.r.x - L.r.x - L.r.w : Infinity;
+      const gy = U && D && (seen(U.r) || seen(D.r)) ? D.r.y - U.r.y - U.r.h : Infinity;
+      if (gx === Infinity && gy === Infinity) return null;
+      return (gx / 100) * vw <= (gy / 100) * vh ? { axis: 'x', near: L.r, far: R.r } : { axis: 'y', near: U.r, far: D.r };
+    }
+    /* The open areas of the space on screen inside [X0, X1] x [Y0, Y1], each the widest clear stretch across a band, the
+       usual gaps kept from every window; with p, only those at p (within a gap of it). */
+    function clearings(ws, p, X0, X1, Y0, Y1) {
+      const obs = here(ws).map((o) => { const g = h.geo(o); return { x0: g.x - GAP_X, x1: g.x + g.w + GAP_X, y0: g.y - GAP_Y, y1: g.y + g.h + GAP_Y }; });
+      const ys = [...new Set([Y0, Y1, ...obs.flatMap((o) => [o.y0, o.y1])])].filter((y) => y >= Y0 && y <= Y1).sort((a, b) => a - b);
+      const out = [];
+      ys.forEach((T, i) => ys.slice(i + 1).forEach((B) => {
+        if (p && (T > p.y + GAP_Y || B < p.y - GAP_Y)) return;
+        const xs = obs.filter((o) => o.y0 < B - 0.05 && o.y1 > T + 0.05).sort((a, b) => a.x0 - b.x0);
+        let x = X0;
+        for (const o of [...xs, { x0: X1, x1: Infinity }]) {
+          const e = Math.min(o.x0, X1);
+          if (e - x > 0.05 && (!p || (x - GAP_X <= p.x && p.x <= e + GAP_X))) out.push({ L: x, R: e, T, B });
+          x = Math.max(x, o.x1);
+        }
+      }));
+      return out;
+    }
+    /* A window r at a spot with no usable open area there, or let go over a window (under), keeps its own size, and
+       nothing is left under it (lead, Nov 2 09:1x and 10:3x). First a small nudge of r itself: within about 15% of its
+       size each way, the point it was made at (pt) still in it, the usual gap from every window, never above y0 or left
+       of x0; then nothing else moves. Else windows past it, starting at or after its top (or its left side), make way down
+       (or to the right) by what they overlap it plus the gap: those it would cover or crowd, those they then run into,
+       and their row-mates past that side, all by one amount, the way that moves the fewest windows, then the least; the
+       rest stays, and windows already over each other stay so. A window before it, above or left of it, is never pushed:
+       r goes just past it instead, down or right, whichever is less. The window under the hand makes way too. With no
+       way at all, r goes past the space's last window, at its top. dry: only says where it would go, moving nothing. */
+    function makeWay(ws, r, dry, under, pt, x0, y0) {
+      if (typeof h.moveWindows !== 'function') return r;
+      const { vw, vh } = size(), all = here(ws), geo = new Map(all.map((o) => [o, h.geo(o)]));
+      const hit = (p, q) => p.x < q.x + q.w - 0.05 && q.x < p.x + p.w - 0.05 && p.y < q.y + q.h - 0.05 && q.y < p.y + p.h - 0.05;
+      const pad = (p, q) => p.x < q.x + q.w + GAP_X - 0.05 && q.x < p.x + p.w + GAP_X - 0.05 && p.y < q.y + q.h + GAP_Y - 0.05 && q.y < p.y + p.h + GAP_Y - 0.05;
+      const dxs = [0], dys = [0];
+      geo.forEach((g) => { if (pad(r, g)) { dxs.push(g.x - GAP_X - r.x - r.w, g.x + g.w + GAP_X - r.x); dys.push(g.y - GAP_Y - r.y - r.h, g.y + g.h + GAP_Y - r.y); } });
+      let small = null;
+      dxs.forEach((dx) => dys.forEach((dy) => {
+        if (Math.abs(dx) > 0.15 * r.w + 0.01 || Math.abs(dy) > 0.15 * r.h + 0.01) return;
+        const b = { ...r, x: r.x + dx, y: r.y + dy }, cost = Math.abs(dx) * vw + Math.abs(dy) * vh;
+        if ((small && small.cost <= cost) || b.x < (x0 || 0) - 0.01 || b.y < (y0 || 0) - 0.01) return;
+        if (pt && (pt.x < b.x - 0.01 || pt.x > b.x + b.w + 0.01 || pt.y < b.y - 0.01 || pt.y > b.y + b.h + 0.01)) return;
+        if (![...geo.values()].some((g) => pad(b, g))) small = { b, cost };
+      }));
+      if (small) return small.b;
+      const way = (a, X) => {
+        const A0 = (g) => (X ? g.x : g.y), A1 = (g) => (X ? g.x + g.w : g.y + g.h), B0 = (g) => (X ? g.y : g.x), B1 = (g) => (X ? g.y + g.h : g.x + g.w);
+        const G = X ? GAP_X : GAP_Y, along = (p, q) => A0(p) < A1(q) - 0.05 && A0(q) < A1(p) - 0.05;
+        const crowds = (p, q) => B0(p) < B1(q) - 0.05 && B0(q) < B1(p) - 0.05 && A0(p) < A1(q) + G - 0.05 && A0(q) < A1(p) + G - 0.05;
+        const row = (p, q) => along(p, q) && Math.max(B0(p), B0(q)) - Math.min(B1(p), B1(q)) <= ATTACH;
+        const past = (o) => o === under || A0(geo.get(o)) >= A0(a) - 0.05;
+        const m = all.filter((o) => past(o) && crowds(a, geo.get(o))), need = Math.max(0, ...m.map((o) => A1(a) + G - A0(geo.get(o))));
+        const moved = (o) => { const g = geo.get(o); return X ? { ...g, x: g.x + need } : { ...g, y: g.y + need }; };
+        for (let grew = true; grew;) {
+          grew = false;
+          all.forEach((o) => {
+            if (m.includes(o)) return;
+            const g = geo.get(o);
+            if (m.some((q) => (crowds(moved(q), g) && !hit(geo.get(q), g)) || (past(o) && row(geo.get(q), g)))) { m.push(o); grew = true; }
+          });
+        }
+        return all.every((o) => m.includes(o) || !hit(a, geo.get(o))) ? { X, m, need, px: need * (X ? vw : vh) } : null;
+      };
+      let a = { ...r };
+      for (let i = 0; i < 8; i++) {
+        const ok = [way(a, false), way(a, true)].filter(Boolean).sort((p, q) => p.m.length - q.m.length || p.px - q.px)[0];
+        if (ok) {
+          if (ok.need > 0 && !dry) h.moveWindows(ws, ok.m, ok.X ? ok.need : 0, ok.X ? 0 : ok.need, true);
+          return a;
+        }
+        const block = all.filter((o) => o !== under && hit(a, geo.get(o))).map((o) => geo.get(o));
+        const down = Math.max(...block.filter((g) => g.y < a.y - 0.05).map((g) => g.y + g.h + GAP_Y));
+        const right = Math.max(...block.filter((g) => g.x < a.x - 0.05).map((g) => g.x + g.w + GAP_X));
+        const byDown = Number.isFinite(down) ? (down - a.y) * vh : Infinity, byRight = Number.isFinite(right) ? (right - a.x) * vw : Infinity;
+        if (byDown === Infinity && byRight === Infinity) break;
+        a = byRight < byDown ? { ...a, x: right } : { ...a, y: down };
+      }
+      return { ...r, x: contentEnd(ws) + 1.5, y: topRow(ws) };
+    }
+    /* A window made at a point of the desktop: by its right-click menu there, or a dock button carried there and let go,
+       held by its title bar at the hand (lead 16:1x, from browse's walk of a busy space: a drop in a gap moved 8 windows a
+       page width, one on a page 12, one at the right edge landed out of view). At the hand, at its own size, wholly in
+       view where nothing is, else where the hand is; else in the open space at the hand, sized to it down to the smallest
+       of use (MIN_W x MIN_H); else nudged a little from where the hand holds it; in a gap between two windows, beside
+       the near one with what is past it making way (owner 23:57); let go over a window, into its row in order (lead
+       19:2x); on bare desktop with no room at the hand, the nearest open place in view, nothing moving (lead 18:0x); only
+       then the windows directly in its
+       way make way, right or down only, never up or left (lead 17:15, as the + does), each by just enough, in view if it
+       was and one way keeps it so, the way that moves the least in all, what they run into the same way (makeRoom 'rd';
+       where that would push one two ways, right or down as for beside(), else down). With no way at all, the first open
+       place (openSpot). Never a row a page width when moving one down will do. pt: the hand, else the point; dry: only
+       says where, moving nothing. */
+    function placeRoom(ws, at, w, hh, hand, dry) {
+      /* the view's own bottom, not the space's: on the board a point below the windows is a place too */
+      const vr = visible(ws), k = 1 / vr.z, { vw, vh } = size(), { top, hh: fit } = rows(ws, vr, k, hh), bot = Math.max(top + fit, vr.y + bottom() * k);
+      const L = Math.max(SIDE, vr.x + SIDE * k), R = Math.max(L, vr.x + vr.w - SIDE * k), H0 = fit;
+      // as wide as the view allows, but never under the smallest of use: a view with no room left at all made a page
+      // window 0 wide, which drew as a 2 px line (owner, Nov 10); it then goes at its own width and the view comes to it
+      const W0 = Math.max(Math.min(w, ofUse().w), Math.min(w, R - L));
+      const mw = Math.min(W0, (MIN_W / vw) * 100), mh = Math.min(H0, (MIN_H / vh) * 100), pt = hand || at, wins = here(ws).map((o) => h.geo(o));
+      const pad = (r) => wins.some((g) => r.x < g.x + g.w + GAP_X - 0.05 && g.x < r.x + r.w + GAP_X - 0.05 && r.y < g.y + g.h + GAP_Y - 0.05 && g.y < r.y + r.h + GAP_Y - 0.05);
+      /* at the hand, at its own size: moved in just enough to be wholly in view where that covers nothing; else right where
+         the hand is when that covers nothing, past the view's side or bottom (the view comes to it, focusWin) */
+      const spot = { x: clamp(at.x, L, R - W0), y: clamp(at.y, top, bot - H0), w: W0, h: H0 };
+      if (!pad(spot)) return spot;
+      const raw = { x: Math.max(L, at.x), y: Math.max(top, at.y), w: W0, h: H0 };
+      if (!pad(raw)) return raw;
+      /* the open space at the hand, the window sized to it down to the smallest of use, as near the spot as it fits */
+      const p = { x: clamp(pt.x, L, R), y: clamp(pt.y, top, bot) };
+      let best = null;
+      clearings(ws, p, L, R, top, bot).forEach((c) => {
+        const cw = Math.min(W0, c.R - c.L), ch = Math.min(H0, c.B - c.T);
+        if (cw < mw - 0.01 || ch < mh - 0.01) return;
+        const x = clamp(spot.x, c.L, c.R - cw), y = clamp(spot.y, c.T, c.B - ch), area = cw * vw * ch * vh, off = Math.abs(x - spot.x) * vw + Math.abs(y - spot.y) * vh;
+        if (!best || area > best.area * 1.001 || (area > best.area * 0.999 && off < best.off)) best = { x, y, w: cw, h: ch, area, off };
+      });
+      if (best) return { x: best.x, y: best.y, w: best.w, h: best.h };
+      /* a small nudge of the window itself from where the hand holds it: within NUDGE of its size each way, flush the usual
+         gap off a neighbour (just under a window its title bar was let go over); past the view's bottom or right side the
+         view comes to it (focusWin), never above or left */
+      const dxs = [0], dys = [0];
+      wins.forEach((g) => { dxs.push(g.x - GAP_X - raw.x - W0, g.x + g.w + GAP_X - raw.x); dys.push(g.y - GAP_Y - raw.y - H0, g.y + g.h + GAP_Y - raw.y); });
+      let near = null;
+      dxs.forEach((dx) => dys.forEach((dy) => {
+        if (Math.abs(dx) > NUDGE * W0 + 0.01 || Math.abs(dy) > NUDGE * H0 + 0.01) return;
+        const r = { ...raw, x: raw.x + dx, y: raw.y + dy }, cost = Math.abs(dx) * vw + Math.abs(dy) * vh;
+        if ((near && near.cost <= cost) || r.x < L - 0.01 || r.y < top - 0.01 || pad(r)) return;
+        near = { r, cost };
+      }));
+      if (near) return near.r;
+      /* in a gap between two windows, side by side or one over the other (owner 23:57: "dropped in a gap, room is made"):
+         beside the near one, level with it as far as the view allows, the usual gap from it, and what is past it in its
+         way makes way, all that way; the near one never moves, so nothing jumps over the new window (flows, batch 8).
+         Only where it fits in the view there and all in its way is past the near one; else the push below. */
+      const bare = !wins.some((g) => pt.x > g.x && pt.x < g.x + g.w && pt.y > g.y && pt.y < g.y + g.h);
+      const gap = bare && typeof h.moveWindows === 'function' && between(ws, p);
+      if (gap) {
+        const X = gap.axis === 'x', n = gap.near;
+        const r = X ? { x: n.x + n.w + GAP_X, y: clamp(n.y, top, bot - H0), w: W0, h: H0 } : { x: clamp(n.x, L, R - W0), y: n.y + n.h + GAP_Y, w: W0, h: H0 };
+        const fits = X ? r.x >= L - 0.01 && r.x + r.w <= R + 0.01 : r.y >= top - 0.01 && r.y + r.h <= bot + 0.01;
+        const past = wins.filter((g) => r.x < g.x + g.w + GAP_X - 0.05 && g.x < r.x + r.w + GAP_X - 0.05 && r.y < g.y + g.h + GAP_Y - 0.05 && g.y < r.y + r.h + GAP_Y - 0.05)
+          .every((g) => (X ? g.x >= n.x + n.w - 0.05 : g.y >= n.y + n.h - 0.05));
+        const keep = here(ws).find((o) => { const g = h.geo(o); return g.x === n.x && g.y === n.y && g.w === n.w && g.h === n.h; });
+        const Rg = fits && past ? makeRoom(ws, r, keep, X ? 'x' : 'y', X ? 'x' : 'y') : null;
+        if (Rg && Rg.ok) return dry ? r : settle4(ws, Rg, r);
+      }
+      /* let go over a window (lead 19:2x, batch 9): the row keeps its order. The hand on its right half: beside it on the
+         right; on its left half: in its place, it moving right. Level with it and as wide as the view allows, down to the
+         smallest of use; it and what is past it in its way move right, all that way, and a row below reaching under it
+         moves down, so nothing jumps over the new window. Only where nothing above reaches into it; beside it that
+         failing, in its place; else the push. */
+      const U = !bare && typeof h.moveWindows === 'function' && wins.find((g) => pt.x > g.x && pt.x < g.x + g.w && pt.y > g.y && pt.y < g.y + g.h);
+      if (U) {
+        const y = clamp(U.y, top, bot - H0), keepU = here(ws).find((o) => { const g = h.geo(o); return g.x === U.x && g.y === U.y && g.w === U.w && g.h === U.h; });
+        const at2 = (x) => ({ x, y, w: Math.min(W0, R - x), h: H0 }), its = [at2(Math.max(L, U.x)), null, Math.max(L, U.x)];
+        for (const [r, keep, from] of pt.x >= U.x + U.w / 2 ? [[at2(U.x + U.w + GAP_X), keepU, U.x + U.w], its] : [its]) {
+          const inWay = wins.filter((g) => r.x < g.x + g.w + GAP_X - 0.05 && g.x < r.x + r.w + GAP_X - 0.05 && r.y < g.y + g.h + GAP_Y - 0.05 && g.y < r.y + r.h + GAP_Y - 0.05);
+          /* it, or past where the new one starts: right; else, under its top (a row below reaching under it): down; else no way */
+          const dir = (g) => (g === U || g.x >= from - 0.05 ? 'x' : g.y >= r.y + 0.05 ? 'y' : null);
+          if (r.w < mw - 0.01 || !inWay.every(dir)) continue;
+          const Ru = makeRoom(ws, r, keep, 'x', dir, 'one');
+          if (Ru.ok) return dry ? r : settle4(ws, Ru, r);
+        }
+      }
+      /* on bare desktop with no room at the hand for even the smallest window (lead 18:0x, batch 9): the nearest open place
+         in view, sized to it down to the smallest of use, and nothing moves; a place past the view does not count */
+      if (bare) {
+        let close = null;
+        clearings(ws, null, L, R, top, vr.y + bottom() * k).forEach((c) => {
+          const cw = Math.min(W0, c.R - c.L), ch = Math.min(H0, c.B - c.T);
+          if (cw < mw - 0.01 || ch < mh - 0.01) return;
+          const x = clamp(spot.x, c.L, c.R - cw), y = clamp(spot.y, c.T, c.B - ch);
+          const off = Math.hypot((Math.max(0, x - p.x, p.x - (x + cw)) / 100) * vw, (Math.max(0, y - p.y, p.y - (y + ch)) / 100) * vh), area = cw * vw * ch * vh;
+          if (!close || off < close.off - 0.5 || (off < close.off + 0.5 && area > close.area)) close = { r: { x, y, w: cw, h: ch }, off, area };
+        });
+        if (close) return close.r;
+      }
+      /* what is directly in its way makes way, right or down; the window itself at the space's start when what it would
+         leave there is under half the smallest window, a sliver nothing can use */
+      if (typeof h.moveWindows === 'function') {
+        const r = { ...spot, x: spot.x - L < (MIN_W / 2 / vw) * 100 * k ? L : spot.x, y: spot.y - top < (MIN_H / 2 / vh) * 100 * k ? top : spot.y };
+        let Rm = makeRoom(ws, r, null, null, null, 'rd');
+        if (!Rm.ok) Rm = makeRoom(ws, r, null, null);
+        if (!Rm.ok) Rm = makeRoom(ws, r, null, 'y', 'y');
+        if (Rm.ok) return dry ? r : settle4(ws, Rm, r);
+      }
+      return openSpot(ws, w, hh, true);
+    }
+    /* The windows in the way of a rect at (a new window, or one just resized or let go) make way, each its own way by just
+       enough to stand the usual gap off it: right for one to its right, down for one below it, never up or left (lead,
+       batch 7); one that is neither goes def ('x' or 'y'; none: the shorter way), and with only every one goes that way
+       (only a function: the way it gives each). Any ways: a window goes one way only. ways 'four': each goes the shortest of its four ways out, up and left too, so what is pushed moves away from where
+       it is pushed (lead 16:1x: a resize let go). ways 'rd' (lead 17:15: a drop or "new ... here"): right or down only;
+       of the two, one that keeps its title bar in view if it was and either does, then its own shorter one, unless the
+       other moves less than half as much in all (it and what it then runs into), so a whole row is not pushed a page
+       width when moving the one down will do. What a moved window then runs into goes the same way by the same amount,
+       so rows and columns keep their shape. keep never moves. from: where keep stood before a resize; a window it did not
+       come nearer to is left as it is (lead 18:5x: only what this resize newly crowds). ok: nothing is left under at,
+       nothing runs into keep, nothing lands on another, nothing is pushed two ways. slide: does it. */
+    function makeRoom(ws, at, keep, def, only, ways, from) {
+      const four = ways === 'four';
+      const { vw, vh } = size(), all = here(ws).filter((o) => o !== keep), geo = new Map(all.map((o) => [o, h.geo(o)])), kg = keep && h.geo(keep);
+      const hit = (p, q) => p.x < q.x + q.w - 0.05 && q.x < p.x + p.w - 0.05 && p.y < q.y + q.h - 0.05 && q.y < p.y + p.h - 0.05;
+      const pad = (p, q) => p.x < q.x + q.w + GAP_X - 0.05 && q.x < p.x + p.w + GAP_X - 0.05 && p.y < q.y + q.h + GAP_Y - 0.05 && q.y < p.y + p.h + GAP_Y - 0.05;
+      const apart = (p, q) => Math.max(((q.x - p.x - p.w) / 100) * vw, ((p.x - q.x - q.w) / 100) * vw, ((q.y - p.y - p.h) / 100) * vh, ((p.y - q.y - q.h) / 100) * vh);
+      const asIs = (o) => !!from && apart(at, geo.get(o)) >= apart(from, geo.get(o)) - 0.5;
+      const needX = (q) => at.x + at.w + GAP_X - q.x, needY = (q) => at.y + at.h + GAP_Y - q.y;
+      const dirOf = (q) => (typeof only === 'function' ? only(q) : only) || (q.y >= at.y + at.h / 2 ? 'y' : q.x >= at.x + at.w / 2 ? 'x' : def || ((needX(q) / 100) * vw <= (needY(q) / 100) * vh ? 'x' : 'y'));
+      /* four ways: the move that takes q out of at's way, the gap kept, the shortest on screen */
+      const out4 = (q) => [[needX(q), 0], [-(q.x + q.w + GAP_X - at.x), 0], [0, needY(q)], [0, -(q.y + q.h + GAP_Y - at.y)]]
+        .reduce((b, m) => (Math.abs(m[0] / 100) * vw + Math.abs(m[1] / 100) * vh < Math.abs(b[0] / 100) * vw + Math.abs(b[1] / 100) * vh ? m : b));
+      const moves = new Map(), after = (o) => { const q = geo.get(o), d = moves.get(o); return d ? { ...q, x: q.x + d.dx, y: q.y + d.dy } : q; };
+      let torn = false;
+      const more = (a, b) => (Math.abs(a) > Math.abs(b) + 0.01 ? a : b);
+      /* four ways or right-or-down: a window goes one way only; pushed two ways (or along both axes), there is no such room */
+      const push = (o, dx, dy) => {
+        // a window pinned in place (arranger.js) never makes way: there is no such room
+        if (o.pin) { torn = true; return false; }
+        const c = moves.get(o) || { dx: 0, dy: 0 };
+        if ((dx && c.dx && Math.sign(dx) !== Math.sign(c.dx)) || (dy && c.dy && Math.sign(dy) !== Math.sign(c.dy))) { torn = true; return false; }
+        if (ways && ((dx && c.dy) || (dy && c.dx))) { torn = true; return false; }
+        const n = { dx: more(dx, c.dx), dy: more(dy, c.dy) };
+        if (Math.abs(n.dx - c.dx) < 0.01 && Math.abs(n.dy - c.dy) < 0.01) return false;
+        moves.set(o, n);
+        return true;
+      };
+      /* right or down: what moving o alone that way moves in all, in px on screen (it and what it then runs into) */
+      const drag = (o, dx, dy) => {
+        const set = new Set([o]);
+        for (let grew = true; grew;) {
+          grew = false;
+          [...set].forEach((p) => {
+            const P0 = geo.get(p), P = { ...P0, x: P0.x + dx, y: P0.y + dy };
+            all.forEach((n) => { const q = geo.get(n); if (set.has(n) || hit(P0, q) || !pad(P, q) || (dx > 0 ? q.x < P0.x : q.y < P0.y)) return; set.add(n); grew = true; });
+          });
+        }
+        return set.size * ((dx / 100) * vw + (dy / 100) * vh);
+      };
+      const vr = visible(ws), k = 1 / vr.z, tb = (30 / vh) * 100 * k, x0 = vr.x, x1 = vr.x + vr.w, y1 = vr.y + (vr.h * bottom()) / 100;
+      const seen = (r) => r.y >= vr.y - 0.05 && r.y + tb <= y1 + 0.05 && Math.min(r.x + r.w, x1) - Math.max(r.x, x0) >= Math.min(r.w, (120 / vw) * 100 * k) - 0.05;
+      const rd = (q, o) => {
+        const opts = [[needX(q), 0], [0, needY(q)]].filter(([dx, dy]) => dx > 0.01 || dy > 0.01).map(([dx, dy]) => ({ dx, dy, in: seen({ ...q, x: q.x + dx, y: q.y + dy }), cost: drag(o, dx, dy) }));
+        const pool = seen(q) && opts.some((m) => m.in) ? opts.filter((m) => m.in) : opts;
+        /* its own shorter move, unless the other drags less than half as much in all (a row pushed a page width) */
+        const own = pool.reduce((b, m) => (!b || (m.dx / 100) * vw + (m.dy / 100) * vh < (b.dx / 100) * vw + (b.dy / 100) * vh ? m : b), null);
+        return pool.find((m) => m !== own && m.cost < own.cost / 2) || own;
+      };
+      all.filter((o) => pad(at, geo.get(o)) && !asIs(o)).forEach((o) => {
+        const q = geo.get(o);
+        if (four) { const [dx, dy] = out4(q); if (Math.abs(dx) + Math.abs(dy) > 0.01) push(o, dx, dy); return; }
+        if (ways === 'rd') { const m = rd(q, o); if (m) push(o, m.dx, m.dy); return; }
+        const X = dirOf(q) === 'x', need = X ? needX(q) : needY(q);
+        if (need > 0) push(o, X ? need : 0, X ? 0 : need);
+      });
+      for (let grew = true; grew && !torn;) {
+        grew = false;
+        [...moves.keys()].forEach((p) => {
+          const d = moves.get(p), P = after(p), p0 = geo.get(p);
+          all.forEach((o) => {
+            const q = geo.get(o);
+            if (o === p || hit(p0, q) || !pad(P, after(o))) return;
+            const dx = (d.dx > 0 && q.x >= p0.x) || (d.dx < 0 && q.x + q.w <= p0.x + p0.w) ? d.dx : 0;
+            const dy = (d.dy > 0 && q.y >= p0.y) || (d.dy < 0 && q.y + q.h <= p0.y + p0.h) ? d.dy : 0;
+            if (push(o, dx, dy)) grew = true;
+          });
+        });
+      }
+      const mvd = [...moves.keys()];
+      const ok = !torn && !mvd.some((o) => (kg && hit(after(o), kg)) || hit(after(o), at)) && !all.some((o) => !moves.has(o) && !asIs(o) && hit(at, geo.get(o)))
+        && !mvd.some((o) => all.some((p) => p !== o && hit(after(o), after(p)) && !hit(geo.get(o), geo.get(p))));
+      const slide = () => {
+        const groups = new Map();
+        moves.forEach((d, o) => { const k = `${d.dx.toFixed(3)},${d.dy.toFixed(3)}`; if (!groups.has(k)) groups.set(k, { d, list: [] }); groups.get(k).list.push(o); });
+        groups.forEach(({ d, list }) => h.moveWindows(ws, list, d.dx, d.dy, true));
+      };
+      return { moves, ok, slide };
+    }
+    /* After w is resized (or let go), the windows it now covers or comes within the usual gap of make way, w staying as it
+       is (lead, batch 7: "the never-cover rule applies when you let go"): what you push moves away from the edge you push,
+       on all four edges (lead 16:1x, batch 8), each by just enough and what it runs into the same way (makeRoom, four
+       ways), the space growing at its start where that goes past it (room), nothing else moving on screen. Where that
+       cannot clear w, right or down as before; else they all go down past it. from: w before the resize, so only what it
+       came nearer to moves. Returns how many moved; dry: only counts. */
+    function clear(ws, w, dry, from) {
+      if (typeof h.moveWindows !== 'function') return 0;
+      const r = h.geo(w), at = { x: r.x, y: r.y, w: r.w, h: r.h };
+      let R = makeRoom(ws, at, w, null, null, 'four', from);
+      if (!R.ok) R = makeRoom(ws, at, w, null, null, null, from);
+      if (!R.ok) R = makeRoom(ws, at, w, 'y', 'y', null, from);
+      if (!R.ok) return 0;
+      if (!dry) settle4(ws, R, at);
+      return R.moves.size;
+    }
+    /* Does R's moves, after growing the board at its start (left or top) by what any of them, or the rect at, goes past it:
+       every window of the board and the view move by that much together, so nothing moves on screen; then the moved
+       windows slide. Returns at where it is after the growing. */
+    function settle4(ws, R, at) {
+      const ends = [...R.moves].map(([o, d]) => { const g = h.geo(o); return { x: g.x + d.dx, y: g.y + d.dy }; }).concat(at ? [at] : []);
+      const gx = Math.max(0, SIDE - Math.min(SIDE, ...ends.map((e) => e.x))), gy = Math.max(0, TOP - Math.min(TOP, ...ends.map((e) => e.y)));
+      if (!gx && !gy) { R.slide(); return at; }
+      ws.pan = (ws.pan || 0) + gx;
+      ws.panY = (ws.panY || 0) + gy;
+      h.moveWindows(ws, [...ws.windows, ...ws.closed], gx, gy, false);
+      /* the moved windows slide once the held move has drawn without sliding */
+      requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(R.slide)));
+      return at && { ...at, x: at.x + gx, y: at.y + gy };
+    }
+    /* A new window beside w (owner 12:39, "add a new page just like side by side to it"; lead 13:1x), on side 'right',
+       'left', 'above' or 'below'. split: the two share w's own rectangle, half each, and nothing else moves; null when a
+       half would be under MIN_W (a page: PAGE_W) x MIN_H at actual size.
+       Otherwise it is w's size, flush on that side the usual gap away. Only the windows in its way make way, each its
+       own way by just enough (makeRoom: right or down, never up or left), and what they run into the same way; w never
+       moves. Where the new window or they would go left of the space's start or above its top, the space grows there by
+       what is missing. Returns { at, own }: where the new window goes
+       and, for a split, w's. dry: only says where, moving nothing; its at is where the new window shows before the view
+       comes to it, in the coordinates of now (the same as at unless the space grows). dims: the new window's own size
+       ({ w, h } in %) for one that is not w's size, such as a page opened from a terminal's link (lead, batch 7). */
+    function beside(ws, w, side, split, dry, dims) {
+      const r0 = h.geo(w), g = { x: r0.x, y: r0.y, w: r0.w, h: r0.h }, X = side === 'left' || side === 'right', fwd = side === 'right' || side === 'below', { vw, vh } = size();
+      const G = X ? GAP_X : GAP_Y, a0 = X ? g.x : g.y, len = X ? g.w : g.h, put = (r, a, l) => (X ? { ...r, x: a, w: l } : { ...r, y: a, h: l });
+      if (split) {
+        const half = (len - G) / 2;
+        if ((half / 100) * (X ? vw : vh) < (X ? (w.type === 'page' ? PAGE_W : MIN_W) : MIN_H)) return null;
+        const first = put(g, a0, half), second = put(g, a0 + half + G, half);
+        return fwd ? { at: second, own: first } : { at: first, own: second };
+      }
+      /* dims: a size of its own ({ w, h } in %) instead of w's, its top (or left side) level with w's */
+      const sz = dims ? { w: dims.w, h: dims.h } : { w: g.w, h: g.h }, nl = X ? sz.w : sz.h;
+      const at = { ...put(g, fwd ? a0 + len + G : a0 - G - nl, nl), ...(X ? { h: sz.h } : { w: sz.w }) }, all = here(ws).filter((o) => o !== w);
+      /* the way for one in the way that is neither right of it nor below it: along the side (right beside it, down under
+         it; for the left side down, for the top right, as back toward w is no way) */
+      const R = makeRoom(ws, at, w, side === 'right' || side === 'above' ? 'x' : 'y'), moves = R.moves, mvd = [...moves.keys()];
+      if (!R.ok) return { at: makeWay(ws, { ...at, x: Math.max(SIDE, at.x), y: Math.max(TOP, at.y) }, dry), moved: all.length };
+      const gx = Math.max(0, SIDE - at.x), gy = Math.max(0, TOP - at.y);
+      const to = { ...at, x: at.x + gx, y: at.y + gy }, v = view(ws);
+      /* The space grows as room at the left does: the view moves with it, so nothing moves on screen until the view comes
+         to the new window. At actual size the view cannot sit lower than the space reaches, so where the space is too
+         short below, what is there slides down instead. */
+      const low = Math.max(100, Math.max(to.y + to.h, ...here(ws).map((o) => { const q = h.geo(o), d = moves.get(o); return q.y + q.h + (d ? d.dy : 0) + gy; })) + 100 - bottom());
+      const holdY = gy > 0 && (v.z !== 1 || (v.y / vh) * 100 + gy <= Math.max(0, low - 100 / v.z) + 0.01);
+      /* moved: how many windows move (all of them when the space grows), so a caller can pick the side that moves none */
+      if (dry) return { at: { ...at, y: holdY || !gy ? at.y : to.y }, moved: gx || gy ? all.length + 1 : mvd.length };
+      const slide = R.slide;
+      if (gx || gy) {
+        if (gx && ws.roomRight) ws.roomRight += gx;
+        if (gx) ws.pan = (ws.pan || 0) + gx;
+        if (holdY) ws.panY = (ws.panY || 0) + gy;
+        const held = gx > 0 || holdY;
+        h.moveWindows(ws, [...ws.windows, ...ws.closed], gx, gy, !held);
+        /* the windows in the way slide once the held move has drawn without sliding */
+        if (mvd.length && held) requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(slide)));
+        else slide();
+      } else slide();
+      return { at: to };
+    }
+    /* The second press of a double-click between two windows. Let go: the far one (right, or lower) makes way by its own
+       width or height, so a window like it fits between them. Held and dragged: the room follows the pointer, wider or
+       back down to the usual gap, and stays where you let go. */
+    function startRoom(e, ws, sec) {
+      if (typeof h.moveWindows !== 'function') return false;
+      const p = toSpace(ws, e.clientX, e.clientY), b = between(ws, p);
+      if (!b) return false;
+      const X = b.axis === 'x', m = inWay(ws, b.axis, X ? p.x : p.y, 1, X ? p.y : p.x, X ? p.y : p.x);
+      if (!m.length) return false;
+      e.preventDefault();
+      stopFling();
+      const a0 = (r) => (X ? r.x : r.y), a1 = (r) => (X ? r.x + r.w : r.y + r.h);
+      const b0 = (r) => (X ? r.y : r.x), b1 = (r) => (X ? r.y + r.h : r.x + r.w);
+      let least = Infinity;
+      m.forEach((q) => here(ws).forEach((s) => {
+        if (m.includes(s)) return;
+        const Q = h.geo(q), S = h.geo(s);
+        if (a1(S) <= a0(Q) + 0.05 && b0(S) < b1(Q) - 0.05 && b0(Q) < b1(S) - 0.05) least = Math.min(least, a0(Q) - a1(S) - (X ? GAP_X : GAP_Y));
+      }));
+      const lo = -Math.max(0, least === Infinity ? 0 : least), z = view(ws).z, sx = e.clientX, sy = e.clientY;
+      let d = 0, pulled = false;
+      h.busy(true);
+      const move = (ev) => {
+        const px = X ? ev.clientX - sx : ev.clientY - sy;
+        if (!pulled && px === 0) return;
+        if (!pulled) sec.style.cursor = X ? 'col-resize' : 'row-resize';
+        pulled = true;
+        const nd = Math.max(lo, (px / z / (X ? size().vw : size().vh)) * 100);
+        if (Math.abs(nd - d) < 0.01) return;
+        h.moveWindows(ws, m, X ? nd - d : 0, X ? 0 : nd - d);
+        d = nd;
+      };
+      const up = (ev) => {
+        sec.style.cursor = '';
+        h.busy(false);
+        if (!pulled && ev.type === 'pointerup') h.moveWindows(ws, m, X ? b.far.w + GAP_X : 0, X ? 0 : b.far.h + GAP_Y, true);
+        sizeCanvas(ws);
+        h.changed(ws);
+      };
+      follow(e, sec, move, up, up);
+      return true;
+    }
+
+    /* ---------- four fingers: the next or previous workspace; with Shift, the next or previous one in its tree ---------- */
+    /* A sideways swipe moves what is on screen and what is beside it with the fingers, as macOS moves its Spaces
+       (owner, Nov 2 14:1x): every step of the fingers' travel 1:1 on screen, the momentum after they lift too. Each
+       workspace, at any depth of the tree, is a board of its own on the strip: kind 'ws' goes to the top-level workspace
+       beside (where it was last), kind 'space' to the next or previous workspace of the tree on screen, depth first
+       (owner: "the only link to the major workspace is the two swipe to go there"). app.js says which one is beside
+       (h.beside) and draws it beside the one on screen for the swipe (h.place), wherever it sits on the strip. Let go
+       (the fingers lift, or no travel for SWIPE_END_MS, or a forward flick's momentum dies out), it completes past half
+       the view, or after a flick of FLICK or faster not pulled back, going on at the speed it had; else it goes back.
+       Reaching the next one completes it at once. With none beside that way (a workspace with nothing inside it, the
+       first or last one, a pop-out with nothing else in it) it pulls at most SWIPE_RUB and goes back, never to another
+       top-level workspace (owner: two swipes in a workspace with no sub-workspaces "still switched between actual
+       different workspaces. wtf"). One step at most per gesture; a gesture that goes on by event time after it went
+       back picks up again. */
+    let slide = null, touch = { n: 0, t: -Infinity, travel: false, was: 0, pinchBy: '' }, touchHeld = false, touchFree = 0;
+    const warned = new Set();
+    const warnOnce = (k, msg) => { if (!warned.has(k)) { warned.add(k); console.error(msg); } };
+    const strip = () => (typeof h.track === 'function' ? h.track() : null);
+    const ease = (p) => 1 - Math.pow(1 - p, 3);
+    const slides = () => typeof h.beside === 'function' && typeof h.place === 'function' && typeof h.goWs === 'function' && typeof h.stripAt === 'function' && !!strip();
+    /* kind: 'ws' (four fingers) or 'space' (Shift + four). */
+    function slideStart(ws, kind) {
+      slide = { kind, ws, gest, dir: 0, to: undefined, off: 0, shown: 0, v: 0, fwd: 0, lt: 0, late: 0, dying: 0, timer: 0, raf: 0, going: false, placed: null };
+      // the same gesture again after a let-go that took it back (its wheels came late): its last event time and speed go on
+      if (gest && gest.carry) Object.assign(slide, gest.carry);
+      const el = strip();
+      if (el) el.style.willChange = 'transform';
+      if (!slides()) warnOnce('slides', 'app.js does not pass track, beside, place, stripAt and goWs, so four fingers cannot move between workspaces');
+    }
+    /* Toward dir: the one beside that way, drawn beside the one on screen. */
+    function slideAim(s, dir) {
+      if (s.placed) { h.place(s.placed, 0); s.placed = null; }
+      s.dir = dir;
+      s.to = dir && slides() ? h.beside(s.kind, s.ws, dir) || undefined : undefined;
+      if (s.to !== undefined) { h.place(s.to, dir); s.placed = s.to; }
+    }
+    /* Where it is drawn: the strip, by how far the fingers have taken it. */
+    function slidePaint(s) {
+      const t = strip();
+      if (!t || typeof h.stripAt !== 'function') return;
+      t.style.transition = 'none';
+      t.style.transform = `translateX(calc(${-h.stripAt(s.ws) * 100}% + ${-s.shown}px))`;
+    }
+    function slideDraw(s) {
+      const { vw } = size(), a = Math.abs(s.off);
+      s.shown = s.to === undefined ? (Math.sign(s.off) * SWIPE_RUB * a) / (a + SWIPE_RUB * 1.5) : clamp(s.off, -vw, vw);
+      slidePaint(s);
+    }
+    /* One step of the swipe: dx px at event time t. */
+    function slideMove(s, dx, t) {
+      if (s.going) return;
+      const dt = s.lt ? t - s.lt : 0;
+      s.lt = t;
+      s.late = Math.max(0, performance.now() - t);
+      if (dt > 0) { const v = dx / Math.max(dt, 4); s.v = s.v ? 0.5 * s.v + 0.5 * v : v; }
+      s.off += dx;
+      const dir = Math.sign(s.off);
+      if (dir && dir !== s.dir) slideAim(s, dir);
+      if (Math.sign(s.v) === s.dir) s.fwd = Math.max(s.fwd, Math.abs(s.v));
+      else if (Math.abs(s.v) > 0.05) { s.fwd = 0; s.dying = 0; }
+      if (s.to !== undefined && Math.abs(s.off) >= size().vw) { slideGo(s, true); return; }
+      slideDraw(s);
+      clearTimeout(s.timer);
+      /* by event time: the latest step coming late (a loaded machine) gives it as much longer, not the gesture's latest
+         ever (lead, Nov 2 19:1x: that held the board up to a second after the fingers lifted), and it is checked in a
+         frame, before which the page is handed any wheels already waiting; fingers still down hold it (their lift lets
+         go, as in macOS Spaces) */
+      const at = s.lt;
+      s.timer = setTimeout(() => requestAnimationFrame(() => { if (s.lt === at && !(s.byTouch && touch.n >= 3)) slideLetGo(s, s.fwd >= FLICK); }), SWIPE_END_MS + Math.min(s.late, 1000));
+      /* a forward flick slowing to nothing: its momentum dying out, or fingers about to come back; after DYING_MS of
+         event time without coming back, it was the momentum, and the switch goes on from here */
+      if (s.to !== undefined && s.fwd >= FLICK && Math.abs(s.v) < FLICK / 6 && !(s.byTouch && touch.n >= 3)) {
+        if (!s.dying) s.dying = t;
+        else if (t - s.dying >= DYING_MS) slideLetGo(s, true);
+      } else s.dying = 0;
