@@ -1360,3 +1360,682 @@
         if (!s.dying) s.dying = t;
         else if (t - s.dying >= DYING_MS) slideLetGo(s, true);
       } else s.dying = 0;
+    }
+    /* Let go: on past half the view, or after a flick not pulled back since (flicked), else back. */
+    function slideLetGo(s, flicked) {
+      if (slide !== s || s.going) return;
+      slideGo(s, s.to !== undefined && (Math.abs(s.off) >= size().vw / 2 || flicked));
+    }
+    /* On to the one beside (done) or back, from where it is drawn at the speed it had; the rest of the gesture's
+       steps go nowhere while it moves. */
+    function slideGo(s, done) {
+      clearTimeout(s.timer);
+      s.going = true;
+      s.goingOn = done;
+      if (s.gest) s.gest.done = true;
+      const from = s.shown, to = done ? s.dir * size().vw : 0, dist = Math.abs(to - from);
+      const ms = dist < 0.5 ? 0 : s.quick ? 160 : clamp((3 * dist) / Math.max(Math.abs(s.v), 0.8), 140, done ? 380 : 320), t0 = performance.now();
+      const frame = (now) => {
+        if (slide !== s) return;
+        if (h.current() !== s.ws) { slideEnd(s, false); return; }
+        const p = ms ? clamp((now - t0) / ms, 0, 1) : 1;
+        s.shown = from + (to - from) * ease(p);
+        slidePaint(s);
+        if (p < 1) s.raf = requestAnimationFrame(frame);
+        else slideEnd(s, done);
+      };
+      s.raf = requestAnimationFrame(frame);
+    }
+    /* The one beside becomes the one on screen exactly where it is drawn, or the one on screen is alone again. */
+    function slideEnd(s, done) {
+      cancelAnimationFrame(s.raf);
+      clearTimeout(s.timer);
+      if (slide === s) slide = null;
+      const g = s.gest;
+      if (g) {
+        if (done) { g.switched = true; g.last = Math.max(g.last, performance.now()); } else if (!g.switched) { g.done = false; g.carry = { lt: s.lt, v: s.v, fwd: s.fwd }; }
+      }
+      const t = strip();
+      if (t) t.style.willChange = '';
+      if (typeof h.goWs === 'function') h.goWs(done && s.to !== undefined ? s.to : s.ws, { still: true });
+      if (s.placed) { h.place(s.placed, 0); s.placed = null; }
+    }
+    /* Anything else that takes the space (a press, a pinch) ends a swipe where it is going. */
+    function slideStop() {
+      const s = slide;
+      if (!s) return;
+      slideEnd(s, s.going && s.to !== undefined && Math.abs(s.shown) > size().vw / 2);
+    }
+    /* The trackpad's touch count from the native stream: while three or more fingers are down, pages are covered so
+       their wheels come here and nothing scrolls under them; the fingers lifting let a swipe go at once. travel: the
+       touches' own sideways px since the last report, which the fingers then follow instead of the wheels. Three move
+       the spaces of the workspace, WS_FINGERS the workspaces. pinch: three fingers spread (above 1) or closed by that
+       ratio since the last report, at x, y (the pointer, in this window's px); it zooms the space there as a pinch's
+       wheels would. A touch's pinch is the stream's or the wheels', whichever came first (pinchBy), never both, and a
+       touch that pinched steps and pans nothing after. */
+    function fingers(n, t, travel, pinch, x, y, pan, shift, step) {
+      const was = touch.n, same = n >= 3 && was >= 3;
+      touch = { n, t, travel: Number.isFinite(travel), was: n >= 3 ? n : was >= 3 ? was : 0, pinchBy: same ? touch.pinchBy : '', shift: !!shift };
+      if (n < 3) { threeSince = 0; pinchWait = 1; }
+      else if (!threeSince) threeSince = t;
+      if (n >= 3) {
+        clearTimeout(touchFree);
+        if (!touchHeld) { touchHeld = true; h.busy(true); }
+        if (pinch > 0) {
+          // The stream reports a pinch only of three or more fingers, so it is the space's once three have been down
+          // PINCH_HOLD_MS; what they pinched before that waits and goes with the first zoom, so a small quick pinch is
+          // not lost (owner, Nov 10: "a three finger pinch over and over again slightly, zero responsiveness": the
+          // first events of a quick pinch used to latch it as a window's pinch, which then zoomed nothing).
+          pinchWait *= pinch;
+          if (touch.pinchBy !== 'wheel' && threeSince > 0 && t - threeSince >= PINCH_HOLD_MS) {
+            touch.pinchBy = 'stream';
+            zoomAt(-100 * PINCH_GAIN * Math.log(pinchWait), x, y, t, 'stream');
+            pinchWait = 1;
+          }
+        }
+        // a pinch is a pinch: a touch that pinched never moves the board, however far the hand drifts as it spreads
+        if (n === 3 && pan && !touch.pinchBy) panFingers(pan.dx, pan.dy, t);
+        else if (n >= WS_FINGERS && step && !touch.pinchBy) stepTo(shift ? 'space' : 'ws', step);
+      } else if (was >= 3) {
+        // three fingers let go: the board shows the rest of their move on the next frames, then glides on (panFrame)
+        if (pan3) pan3.lifted = t;
+        step4 = null;
+        if (slide && slide.byTouch) slideLetGo(slide, slide.fwd >= FLICK);
+        // the stream's pinch has no reports after its fingers lift: it ends now (a wheels' pinch waits for its last wheels)
+        if (pinching && !pinching.over && pinching.by === 'stream') endPinch();
+        touchFree = setTimeout(() => { if (touchHeld && touch.n < 3) { touchHeld = false; h.busy(false); } }, GAP_MS);
+      }
+    }
+    /* Three fingers move around the space (owner, Nov 9 note: "the whole three fingers swiping and movement for moving
+       around the workspace"), 1:1 with the fingers in any direction, gliding on when they lift fast; never past what is
+       in the space (it keeps to the board as two-finger pans did, so it adds no room: owner, "a three finger swipe keeps
+       adding an infinite amount of spaces"). dx, dy: the fingers' travel in px on screen since the last report. */
+    let pan3 = null;   // while three fingers move the board: see panFingers
+    const RESAMPLE_MIN = 8, RESAMPLE_MAX = 40;   // ms: the least and most each frame shows the fingers behind it
+    /* How far behind each frame the board shows where the fingers were: far enough that nearly every frame (nine in ten)
+       falls between two reports that have come in, so it is drawn from them rather than guessed. It is the 90th
+       percentile, over the last REACH_N reports, of how long after one report's touch the next one came in: the gap
+       between reports plus how much later than the quickest the next was delivered. The owner's reports came every 12 to
+       32 ms and up to 20 ms late (Nov 10), not the 8 ms this was first set for, so most frames ran past the last report
+       and the board held, then jumped. */
+    let resample = 16;
+    const reach = [], REACH_N = 40;
+    const PREDICT_MS = 8;    // past the last report, a frame goes on at the fingers' speed at most this long
+    const RELEASE_MS = 50;   // a glide's speed: the fingers' over their last this long before they lift
+    const RELEASE_STILL_MS = 40;   // fingers that stopped this long before lifting do not glide
+    const GLIDE_MIN = 0.1;   // px per ms of the fingers below which a lift does not glide
+    const TURN_HOLD_MS = 60; // the fingers going back against the move are shown only once they have for this long
+    const AXES = ['x', 'y'];
+    /* The fingers' travel in the board's px (x right, y down), along their reports by event time. Each report only adds
+       to it; the board is moved once a frame, on requestAnimationFrame, to where the fingers were resample ms before that
+       frame (between the two reports around then), as macOS and Chrome resample a scroll to the display: moving the board
+       on each report moved it one, two or three reports a frame, unevenly (owner, Nov 10: three fingers "not smooth ...
+       clankiness"; measured 24, 24, 72, 24, 12, 12, 36 px a frame for a steady swipe). */
+    function panFingers(dx, dy, t) {
+      const ws = h.current();
+      if (!ws || (!dx && !dy)) return;
+      stopFling();
+      slideStop();
+      if (!pan3 || pan3.ws !== ws || pan3.lifted) {
+        // a new touch while the last one's move is still being shown: that one is shown whole at once
+        if (pan3) {
+          cancelAnimationFrame(pan3.raf);
+          const o = pan3, end = (k) => (o.turnT[k] ? o.far[k] : o.at[k]) + o.ease[k];
+          const ddx = end('x') - o.shown.x, ddy = end('y') - o.shown.y;
+          if (o.ws === ws && (ddx || ddy)) { const v = view(ws), to = keptIn(ws, v, v.x - ddx / v.z, v.y - ddy / v.z); showPan(ws, to.x, to.y, v.z); }
+        }
+        // the first report carries what the fingers moved since three came down (touch.js holds the move back a moment)
+        const t0 = threeSince > 0 && threeSince < t ? Math.max(threeSince, t - 50) : t - 8;
+        pan3 = { ws, at: { x: 0, y: 0 }, shown: { x: 0, y: 0 }, samples: [{ t: t0, x: 0, y: 0 }], sx: 0, sy: 0, axis: null, raf: 0, last: t, lifted: 0,
+          dir: { x: 0, y: 0 }, far: { x: 0, y: 0 }, farT: { x: t0, y: t0 }, turnT: { x: 0, y: 0 }, ease: { x: 0, y: 0 } };
+      }
+      // Steadied, as the two-finger pan was (owner, Nov 1 and 2): a move that starts AXIS times more along one axis keeps
+      // to that axis, so a hand's wobble does not shake the board, until a step goes clearly more across it than along it
+      // (the fingers turned). A move that starts diagonal is free.
+      if (pan3.axis === null) {
+        pan3.sx += dx;
+        pan3.sy += dy;
+        if (Math.abs(pan3.sx) + Math.abs(pan3.sy) >= DECIDE_PX * 2) {
+          pan3.axis = Math.abs(pan3.sx) > AXIS * Math.abs(pan3.sy) ? 'x' : Math.abs(pan3.sy) > AXIS * Math.abs(pan3.sx) ? 'y' : '';
+          dx = pan3.sx;
+          dy = pan3.sy;
+        } else {
+          dx = 0;
+          dy = 0;
+        }
+      } else if (pan3.axis) {
+        const across = pan3.axis === 'x' ? dy : dx, along = pan3.axis === 'x' ? dx : dy;
+        if (Math.abs(across) > 2 * Math.abs(along) && Math.abs(across) >= DECIDE_PX) pan3.axis = '';
+      }
+      if (pan3.axis === 'x') dy = 0;
+      else if (pan3.axis === 'y') dx = 0;
+      // The board moves with the fingers (touch.js turns their travel the way this Mac scrolls): with natural scrolling,
+      // fingers up bring what is further down into view, exactly as the two-finger pan did (owner, Nov 10 13:09: three
+      // fingers up "to scroll down" went "up and up").
+      pan3.at.x += dx;
+      pan3.at.y += dy;
+      // how long after the last report's touch this one came in (only while the fingers keep moving)
+      const prev = pan3.samples[pan3.samples.length - 1];
+      if (pan3.real && t - prev.t < 100) {
+        reach.push(performance.now() - prev.t);
+        if (reach.length > REACH_N) reach.shift();
+        resample = clamp(Math.max(...reach), RESAMPLE_MIN, RESAMPLE_MAX);
+      }
+      pan3.real = true;
+      pan3.samples.push({ t, x: pan3.at.x, y: pan3.at.y });
+      // The move's way on each axis, its furthest point that way, and a turn back from there. A hand easing back as its
+      // fingers lift is a few points against the move in the last tens of ms (owner, Nov 10: a swipe "bounced back"): a
+      // turn is shown only once it has lasted TURN_HOLD_MS, so a lift inside that never shows it (panFrame).
+      for (const k of AXES) {
+        const p = pan3, a = p.at[k];
+        if (!p.dir[k]) {
+          if (Math.abs(a) >= DECIDE_PX) Object.assign(p, { dir: { ...p.dir, [k]: Math.sign(a) }, far: { ...p.far, [k]: a }, farT: { ...p.farT, [k]: t } });
+        } else if (p.dir[k] * a >= p.dir[k] * p.far[k]) {
+          p.far[k] = a;
+          p.farT[k] = t;
+          p.turnT[k] = 0;
+        } else if (!p.turnT[k]) {
+          p.turnT[k] = t;
+        }
+      }
+      while (pan3.samples.length > 3 && t - pan3.samples[1].t > 250) pan3.samples.shift();
+      pan3.last = t;
+      if (!pan3.raf) pan3.raf = requestAnimationFrame(panFrame);
+    }
+    // The fingers' travel at time at: between the two reports around it; past the last, on at their speed for at most
+    // PREDICT_MS.
+    function travelAt(s, at) {
+      const n = s.length, last = s[n - 1];
+      if (at >= last.t) {
+        const prev = n > 1 ? s[n - 2] : last, span = last.t - prev.t, ahead = Math.min(at - last.t, PREDICT_MS);
+        return span > 0 ? { x: last.x + ((last.x - prev.x) / span) * ahead, y: last.y + ((last.y - prev.y) / span) * ahead } : { x: last.x, y: last.y };
+      }
+      if (at <= s[0].t) return { x: s[0].x, y: s[0].y };
+      let i = n - 2;
+      while (i > 0 && s[i].t > at) i--;
+      const a = s[i], b = s[i + 1], k = (at - a.t) / Math.max(1e-6, b.t - a.t);
+      return { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k };
+    }
+    // The fingers' speed as they lift, px per ms, on each axis: the least-squares slope of their travel over its last
+    // RELEASE_MS before they stopped going the move's way (a turn the lift cut short is no part of it), only that way (a
+    // hand easing back never sends the board back: owner, Nov 10, "it just bounced back to the right"), and none when
+    // the fingers had stopped before lifting.
+    function releaseSpeed(p) {
+      const v = { x: 0, y: 0 };
+      for (const k of AXES) {
+        if (!p.dir[k] || (p.axis && p.axis !== k)) continue;
+        // a turn the lift cut short was moving the other way up to the lift: the fingers were not still
+        const end = p.turnT[k] ? p.farT[k] : p.samples[p.samples.length - 1].t;
+        if (p.lifted - end > (p.turnT[k] ? RELEASE_STILL_MS + TURN_HOLD_MS : RELEASE_STILL_MS)) continue;
+        const w = p.samples.filter((q) => q.t <= end && end - q.t <= RELEASE_MS);
+        if (w.length < 3 || end - w[0].t < 16) continue;
+        const mt = w.reduce((s, q) => s + q.t, 0) / w.length, mv = w.reduce((s, q) => s + q[k], 0) / w.length;
+        const den = w.reduce((s, q) => s + (q.t - mt) ** 2, 0), slope = den > 0 ? w.reduce((s, q) => s + (q.t - mt) * (q[k] - mv), 0) / den : 0;
+        if (Math.sign(slope) === p.dir[k]) v[k] = slope;
+      }
+      return Math.hypot(v.x, v.y) < GLIDE_MIN ? { x: 0, y: 0 } : v;
+    }
+    function panFrame(T) {
+      const p = pan3;
+      if (!p) return;
+      p.raf = 0;
+      const ws = p.ws;
+      if (h.current() !== ws) { pan3 = null; settle(ws); return; }
+      // the delay follows resample by at most 1 ms a frame: a jump would show the fingers at an earlier moment than the
+      // frame before did (the board held a frame, then took two at once) or skip a stretch of them
+      p.delay = p.delay === undefined ? resample : p.delay + clamp(resample - p.delay, -1, 1);
+      const last = p.samples[p.samples.length - 1], at = T - p.delay, done = !!p.lifted && at >= last.t;
+      // the speed it glides on at, read before a turn the lift cut short is let go
+      const sp = done ? releaseSpeed(p) : null;
+      const want = done ? { x: p.at.x, y: p.at.y } : travelAt(p.samples, at);
+      for (const k of AXES) {
+        if (!p.turnT[k]) continue;
+        if (done) {
+          // the fingers lifted inside a turn: it was the hand easing back, never shown
+          p.at[k] = p.far[k];
+          want[k] = p.far[k];
+          p.turnT[k] = 0;
+        } else if (at - p.turnT[k] < TURN_HOLD_MS) {
+          want[k] = p.far[k];
+        } else {
+          // a real turn: the move's way is now back, from here; the board catches up with it over a few frames
+          p.ease[k] += p.far[k] - want[k];
+          p.dir[k] = -p.dir[k];
+          p.far[k] = p.at[k];
+          p.farT[k] = p.last;
+          p.turnT[k] = 0;
+        }
+      }
+      for (const k of AXES) {
+        if (!p.ease[k]) continue;
+        want[k] += p.ease[k];
+        // once the fingers are off, the frame the glide takes over shows the rest of the catch-up
+        p.ease[k] = done || Math.abs(p.ease[k]) < 0.5 ? 0 : p.ease[k] * 0.75;
+      }
+      // the frame the glide takes over goes as far as the fingers would have by its time (since the last report, or the
+      // last frame, whichever is later), so the board never slows for a frame between the move and its glide
+      if (sp) for (const k of AXES) want[k] += sp[k] * Math.max(0, at - Math.max(last.t, p.prevAt || -Infinity));
+      p.prevAt = at;
+      // a frame never moves the board back against the move: only a turn the fingers held (above) does. A guess past the
+      // last report that the next report undercuts, or a late report, would otherwise show as a shake.
+      for (const k of AXES) if (p.dir[k] && (want[k] - p.shown[k]) * p.dir[k] < 0) want[k] = p.shown[k];
+      const dx = want.x - p.shown.x, dy = want.y - p.shown.y;
+      p.shown = { x: want.x, y: want.y };
+      if (dx || dy) {
+        const v = view(ws), to = keptIn(ws, v, v.x - dx / v.z, v.y - dy / v.z);
+        showPan(ws, to.x, to.y, v.z);
+      }
+      if (!sp) { p.raf = requestAnimationFrame(panFrame); return; }
+      // the fingers have lifted and the board shows all of their move: it glides on from this very frame, at their speed
+      // (the board moves against the view: a view px is a finger px divided by the zoom)
+      pan3 = null;
+      const v = view(ws);
+      if (sp.x || sp.y) startFling(ws, v.x, v.y, -sp.x / v.z, -sp.y / v.z, T);
+      else settle(ws);
+    }
+    /* Where a pan from view v toward (x, y) may go: the space's edges stop at the view's edges, so a pan never shows
+       board past what is in the space (owner, Nov 8 note: "it keeps on adding some infinite amount of spaces to the left
+       or right"; Nov 29: it still did up and down, when half a view past the windows was allowed on every side). A view
+       already further out may still come back in, and does not jump. */
+    function keptIn(ws, v, x, y) {
+      const { vw, vh } = size(), lim = limits(ws, v.z);
+      const bound = (from, to, lo, hi) => (to > from && to > hi ? Math.max(from, hi) : to < from && to < lo ? Math.min(from, lo) : to);
+      return { x: bound(v.x, x, toPx(lim.x0, vw), toPx(lim.x1, vw)), y: bound(v.y, y, toPx(lim.y0, vh), toPx(lim.y1, vh)) };
+    }
+    /* The least and most a space's view (its top left) may be at zoom z, in % of the view at 100%: from the space's start
+       (0, or further left where a window starts) to where its end meets the view's right edge, and from its top to where
+       its bottom meets the view's bottom. A space no larger than the view stays at its start. */
+    function limits(ws, z) {
+      const x0 = Math.min(0, contentStart(ws)), y0 = 0, vw = size().vw;
+      return { x0, x1: Math.max(x0, spaceEnd(ws) - (seenW(vw) / vw) * 100 / z), y0, y1: Math.max(y0, spaceBottom(ws) - 100 / z) };
+    }
+    /* Four fingers sideways switch to the workspace beside (with Shift held, the next or previous one in its tree), as soon as
+       they have gone STEP_PX one way: a short quick swipe is enough, as macOS's own desktop swipe (owner, Nov 9: "it
+       requires me to do a long four finger swipe before it switches"). One switch per touch. */
+    let step4 = null;  // { kind, acc, done } for the fingers down now
+    function stepFingers(kind, dx) {
+      if (!step4 || step4.kind !== kind) step4 = { kind, acc: 0, done: false };
+      if (step4.done) return;
+      step4.acc += dx;
+      if (Math.abs(step4.acc) < STEP * size().vw) return;
+      step4.done = true;
+      stepTo(kind, Math.sign(step4.acc));
+    }
+    /* One step to the top-level workspace (kind 'ws') or the workspace of the tree ('space') beside, dir +1 next or -1
+       previous, at once. */
+    function stepTo(kind, dir) {
+      if (!step4) step4 = { kind, acc: 0, done: true };
+      step4.done = true;
+      const ws = h.current();
+      if (!ws) return;
+      stopFling();
+      slideStop();
+      gest = null;
+      slideStart(ws, kind);
+      const sl = slide;
+      sl.quick = true;
+      slideAim(sl, dir);
+      if (sl.to === undefined) { sl.shown = (dir * SWIPE_RUB) / 3; slidePaint(sl); }
+      slideGo(sl, sl.to !== undefined);
+    }
+    /* Two fingers (wheels) are one gesture with one owner, chosen at its start: three or more fingers down (the touch
+       stream) give it to them; else the board (pan), when it started over bare desktop or moves mostly sideways over
+       something that cannot scroll that way; else content (a terminal, page or note scrolls as before). The board moves
+       with the fingers 1:1 in any direction, and macOS's momentum after they lift carries it on. Steadied: a gesture
+       that starts AXIS times more along one axis than the other keeps to that axis, so a hand's wobble does not shake
+       the board, until a step moves more across it than along it (the fingers turned); over a window only its sideways
+       part moves the board, so up and down stay the window's. The gap that ends a gesture is measured by
+       event time, so events that waited behind a slow one stay part of it. bare: the gesture's first event was over
+       bare desktop. late: a page's wheel, whose page can tell it used the wheel only after (it scrolled something
+       beside the wheel's path, as a spreadsheet does); such a wheel hands the gesture back to the page. Returns whether
+       nav took this event. */
+    function take(dx, dy, t, canScroll, bare, late) {
+      if (touch.n >= 3) {
+        if (!touch.travel && !touch.pinchBy && touch.n >= WS_FINGERS && Math.abs(dx) >= Math.abs(dy)) stepFingers(touch.shift ? 'space' : 'ws', dx);
+        return true;
+      }
+      if (!gest || t - gest.last > GAP_MS || gest.owner === 'fingers') {
+        if (slide && !slide.going) slideStop();
+        gest = { start: t, last: t, sx: 0, sy: 0, travel: 0, owner: '', axis: '', acc: 0, done: false, switched: false, bare: !!bare };
+      }
+      gest.last = Math.max(gest.last, t);
+      gest.travel += Math.abs(dx) + Math.abs(dy);
+      if (!gest.owner) {
+        gest.sx += dx;
+        gest.sy += dy;
+        if (Math.abs(gest.sx) + Math.abs(gest.sy) < DECIDE_PX) return Math.abs(dx) > Math.abs(dy) || gest.bare;
+        const side = Math.abs(gest.sx) > Math.abs(gest.sy);
+        // two fingers are the window's (scroll, a page's back and forward), never the board's, bare board included: three
+        // fingers move around the space (owner, Nov 9 note and Nov 10: "two fingers is still being used to move around")
+        gest.owner = 'content';
+        if (gest.owner === 'content') return false;
+        stopFling();
+        gest.axis = !gest.bare ? 'x' : Math.abs(gest.sx) > AXIS * Math.abs(gest.sy) ? 'x' : Math.abs(gest.sy) > AXIS * Math.abs(gest.sx) ? 'y' : '';
+        dx = gest.sx;
+        dy = gest.sy;
+      }
+      if (gest.owner !== 'pan') return false;
+      // a step that moves more across a kept axis than along it, by DECIDE_PX or more, is the fingers turning: free
+      const across = gest.axis === 'x' ? dy : dx, along = gest.axis === 'x' ? dx : dy;
+      if (gest.bare && gest.axis && Math.abs(across) > Math.abs(along) && Math.abs(across) >= DECIDE_PX) gest.axis = '';
+      panBy(gest.axis === 'y' ? 0 : dx, gest.axis === 'x' ? 0 : dy);
+      return true;
+    }
+
+    let pinchWait = 1;   // a three-finger pinch's ratio not yet applied (before PINCH_HOLD_MS)
+    let threeSince = 0;  // when three or more fingers last came down and stayed down (performance clock), 0 under three
+    /* A trackpad report's time (t: the touch's own time in epoch ms, from the native module in main) on this page's clock.
+       The two clocks drift apart: this page set its own against the wall clock when it loaded, and the owner's ran 34 to
+       57 ms behind main's (Nov 10). Taken as it was, every touch was that far in this page's future: three fingers showed
+       the board some 50 ms behind them instead of resample ms, by an amount that wandered, and a page's pinch and three
+       fingers coming down were compared 50 ms apart. clockOff is the shortest delivery of the last TOOK_N reports (no
+       report arrives before its touch; one that was stamped wrong is gone again after TOOK_N), taken as fingers come down
+       and kept until they are all off, so the times within one touch never shift against each other. */
+    let clockOff = null, clockDown = false;
+    const took = [], TOOK_N = 64;
+    function touchTime(epoch, n) {
+      const own = epoch - performance.timeOrigin;
+      took.push(performance.now() - own);
+      if (took.length > TOOK_N) took.shift();
+      if (clockOff === null || !clockDown) clockOff = Math.min(...took);
+      clockDown = n > 0;
+      return own + clockOff;
+    }
+    /* What a pinch at t (performance clock) is for, decided once, at its first event: 'space' only when three or more
+       fingers are down as it begins and have been for PINCH_HOLD_MS, else 'win'. A third finger or a thumb grazes the
+       trackpad for a few ms as a two-finger pinch begins (the owner's own touches, Nov 8: 7, 8 and 32 ms), and counting
+       any three in the moments before made such a pinch the space's: the page zoomed, then the whole workspace (owner,
+       Nov 9). Three real fingers are down well before their pinch is (25 measured: 1 under 50 ms). Latched for the whole
+       pinch: only no wheel for GAP_MS starts another. With no touch stream (no module) every pinch is the window's. */
+    let pinchK = null;   // { kind, last }
+    function pinchKind(t) {
+      if (pinchK && t - pinchK.last <= GAP_MS) { pinchK.last = Math.max(pinchK.last, t); return pinchK.kind; }
+      const three = touch.n >= 3 && threeSince > 0 && t - threeSince >= PINCH_HOLD_MS;
+      pinchK = { kind: three ? 'space' : 'win', last: t };
+      return pinchK.kind;
+    }
+    let panSave = 0;
+    function panBy(dx, dy) {
+      const ws = h.current();
+      if (!ws) return;
+      const v = view(ws), to = keptIn(ws, v, v.x + dx / v.z, v.y + dy / v.z);
+      showPan(ws, to.x, to.y, v.z);
+      clearTimeout(panSave);
+      panSave = setTimeout(() => settle(ws), GAP_MS);
+    }
+
+    /* ---------- pinch: zoom the space around the fingers ---------- */
+    /* Chromium hands a trackpad pinch over as ctrl-wheel events, zoom factor exp(-deltaY / 100) per event. The board
+       point under the pointer as a pinch begins stays under the pointer for the whole pinch, exactly, as on a Miro board
+       (owner, Nov 1 18:53; Dec 18: "zoom into whatever window I'm zooming over, with precision"): pinching in over a
+       window brings that window toward full view around that point, and pinching out draws everything toward it, so
+       what is in view stays in view. A pointer that moves during the pinch takes the point along. Only the look
+       changes: windows keep their layout size, so terminals keep their columns and rows. Nothing holds the zoom during a
+       pinch; one that ends within SNAP of 100% settles there, gliding, around the pointer:
+       that is the way back to 100%.
+       Like a swipe, a pinch is one gesture by event time (t), so events that waited behind a slow frame stay part of it,
+       and its end, which saves the view, waits as long again as the last event waited (the stream's ends as its fingers
+       lift), and for whatever is held (a window, the desktop) to be let go; once another space is on screen, there is
+       nothing to save. */
+    /* The space at zoom z, the point px, py of the view (px from its top left) staying put. */
+    function zoomAround(ws, z, px, py) {
+      const v = view(ws), { vw, vh } = size();
+      Object.assign(ws, { zoom: z, pan: toPct(v.x + px / v.z - px / z, vw), panY: toPct(v.y + py / v.z - py / z, vh) });
+    }
+    /* The space at zoom z with the pinch's board point (ax, ay, px at zoom 1) under its pointer (px, py of the view). */
+    function zoomAnchored(ws, p, z) {
+      const { vw, vh } = size();
+      Object.assign(ws, { zoom: z, pan: toPct(p.ax - p.px / z, vw), panY: toPct(p.ay - p.py / z, vh) });
+    }
+    /* A pinch's zoom is drawn once a frame: the touch stream reports two or three times a frame, and drawing each one
+       laid the board out again each time (6 to 18 ms of every frame on a busy board, Nov 25). */
+    let zoomFrame = 0, zoomWs = null;
+    function showSoon(ws) {
+      zoomWs = ws;
+      if (zoomFrame) return;
+      zoomFrame = requestAnimationFrame(() => {
+        zoomFrame = 0;
+        const w = zoomWs;
+        zoomWs = null;
+        if (!w) return;
+        show(w, false, false, true);
+      });
+    }
+    /* by: what drives the pinch, 'stream' (the touches) or 'wheel' (Chromium's). */
+    function zoomAt(dy, cx, cy, t, by) {
+      const ws = h.current();
+      if (!ws) return;
+      stopFling();
+      slideStop();
+      // where the board is on screen and the point under the pointer, read once a pinch (reading it lays the board out)
+      if (!pinching || pinching.over || pinching.ws !== ws || t - pinching.last > GAP_MS) {
+        const r = vp.getBoundingClientRect(), v = view(ws);
+        // three fingers that were moving the board stop where it is shown: from here they pinch
+        if (pan3) { cancelAnimationFrame(pan3.raf); pan3 = null; }
+        pinching = { ws, last: t, rect: r, ax: v.x + (cx - r.left) / v.z, ay: v.y + (cy - r.top) / v.z };
+      }
+      const p = pinching, r = p.rect;
+      p.by = by;
+      p.last = Math.max(p.last, t);
+      p.px = cx - r.left;
+      p.py = cy - r.top;
+      const v = view(ws), z = clamp(Math.exp(Math.log(v.z) - dy / 100), zmin(ws), ZMAX);
+      const c = h.canvas(ws);
+      if (c && c.style.willChange) c.style.willChange = '';
+      zoomAnchored(ws, p, z);
+      showSoon(ws);
+      const w = view(ws);
+      if (grab && grab.ws === ws && (w.z !== v.z || w.x !== v.x || w.y !== v.y)) grab.rebase();
+      clearTimeout(pinchTimer);
+      pinchTimer = setTimeout(endPinch, 250 + clamp(performance.now() - t, 0, 1000));
+    }
+    function endPinch() {
+      clearTimeout(pinchTimer);
+      const p = pinching;
+      if (!p || p.over) return;
+      // something held (a window, the desktop) is let go first; the pinch's own fingers lifting are not a hold
+      if (document.body.classList.contains('busy') && !(touchHeld && touch.n < 3)) { pinchTimer = setTimeout(endPinch, 250); return; }
+      p.over = true;
+      const ws = p.ws, here = !!h.canvas(ws) && h.current() === ws, z = view(ws).z;
+      if (here && z !== 1 && Math.abs(Math.log(z)) <= SNAP) {
+        zoomAnchored(ws, p, 1);
+        setView(ws, view(ws), true);
+      } else if (h.canvas(ws)) show(ws, false);
+      h.changed(ws);
+    }
+    /* A pinch (Chromium's ctrl-wheel) zooms the space only with three fingers down (the owner's Miro zoom, MAC_NOTES
+       58 a / 60). With two it belongs to what is under them (58 b): over a window it goes to that window as a bubbling
+       'flow-pinch' { factor, x, y, t } (factor the zoom ratio of this event; its note or terminal zooms itself; a page
+       zooms itself in guest-preload and never sends its pinch here), and over bare desktop it does nothing. A space's
+       pinch keeps its last wheels, which can come after the lift, by event time. */
+    function pinchAt(e) {
+      const dy = e.deltaY * (e.deltaMode === 1 ? 16 : 1);
+      const kind = pinchKind(e.timeStamp);
+      if (kind === 'space') {
+        if (!touch.pinchBy) touch.pinchBy = 'wheel';
+        if (touch.pinchBy === 'wheel') zoomAt(dy, e.clientX, e.clientY, e.timeStamp, 'wheel');
+        return;
+      }
+      const win = e.target.closest && e.target.closest('.win');
+      if (win) e.target.dispatchEvent(new CustomEvent('flow-pinch', { bubbles: true, detail: { factor: Math.exp(-dy / 100), x: e.clientX, y: e.clientY, t: performance.timeOrigin + e.timeStamp } }));
+    }
+    vp.addEventListener('wheel', (e) => {
+      if (e.ctrlKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        pinchAt(e);
+        return;
+      }
+      if (pinching && e.timeStamp - pinching.last < GAP_MS) return;
+      const bare = !!e.target.closest && !e.target.closest('.win, .away') && !!e.target.closest('.ws');
+      if (take(e.deltaX, e.deltaY, e.timeStamp, (dir) => scrollsX(e.target, dir, vp), bare)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }, { capture: true, passive: false });
+
+    /* ---------- removing a workspace ---------- */
+    /* A workspace as itself or by its index in the list of every workspace. */
+    const wsOf = (x) => (typeof x === 'number' ? h.workspaces()[x] : x);
+    function removeWorkspace(which) {
+      const ws = wsOf(which);
+      return ws && typeof h.closeWorkspace === 'function' ? h.closeWorkspace(ws) : false;
+    }
+
+    /* ---------- a popped-out workspace lives only in its pop-out ---------- */
+    /* In the main window a workspace open in a pop-out, or inside one that is, has no page and no terminal client of its
+       own (each page loads once, each terminal has one tmux client) and shows only its name and "in another window"; a
+       click brings that window forward. A pop-out takes the workspace it shows and every workspace inside it. */
+    let away = new Set();   // ids of the workspaces open in pop-outs
+    /* Only once app.js passes release and refresh (its side of this) does a pop-out take a workspace away from here. */
+    const awayOn = !h.solo && typeof h.release === 'function' && typeof h.refresh === 'function';
+    const lineOf = (ws) => (typeof h.path === 'function' ? h.path(ws) : [ws]);
+    /* The workspace whose pop-out holds ws (itself or one it is inside), or null. */
+    const holderAway = (ws, set = away) => (awayOn && ws ? lineOf(ws).find((n) => set.has(String(n.id))) || null : null);
+    const wsAway = (ws) => !!holderAway(ws);
+    const awayEls = new Map();
+    function showAway(ws) {
+      const c = ws && h.canvas(ws), sec = c && c.parentElement;
+      if (!sec) return;
+      const on = wsAway(ws);
+      let el = awayEls.get(ws.id);
+      if (!on) { if (el) el.style.display = 'none'; return; }
+      if (!el || el.parentElement !== sec) {
+        el = document.createElement('div');
+        el.className = 'away';
+        el.style.cssText = 'position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;cursor:pointer;user-select:none;-webkit-user-select:none';
+        el.addEventListener('click', () => bringAway(ws));
+        sec.appendChild(el);
+        awayEls.set(ws.id, el);
+      }
+      if (el.dataset.name !== ws.name) {
+        const line = (text, css) => Object.assign(document.createElement('div'), { textContent: text, style: css });
+        el.replaceChildren(line(ws.name, 'color:#cfcfd4;font-size:14px'), line('in another window', 'color:#8d8d93;font-size:12px'));
+        el.dataset.name = ws.name;
+      }
+      el.style.display = 'flex';
+    }
+    /* Brings forward the pop-out that holds this workspace. */
+    function bringAway(ws) {
+      const at = holderAway(ws), space = { ws: at ? at.id : ws.id };
+      window.flow.focusPopout(space).then((ok) => {
+        if (!ok) console.warn(`flow: no window holds ${space.ws} any more, so none came forward`);
+      }, (err) => console.error('flow: could not bring the pop-out forward', err));
+    }
+    function setAway(list) {
+      if (!awayOn) return;
+      const before = away;
+      away = new Set((Array.isArray(list) ? list : []).map((p) => p && p.ws).filter(Boolean).map(String));
+      h.workspaces().forEach((ws) => {
+        const now = wsAway(ws), then = !!holderAway(ws, before);
+        if (now !== then) {
+          if (now) ws.windows.forEach((w) => h.release(w));
+          h.refresh(ws);
+        }
+        if (takeBack(ws)) h.changed(ws);
+      });
+      showAway(h.current());
+    }
+    /* A workspace's view moves with it between windows. Its pop-out keeps the view it shows as popView (app.js); once the
+       workspace is not in a pop-out, that view is its own here. */
+    function takeBack(ws) {
+      const pv = ws.popView;
+      if (!pv || wsAway(ws)) return 0;
+      delete ws.popView;
+      if (pv.old) return 1;
+      Object.assign(ws, viewOf(pv));
+      if (h.canvas(ws)) sizeCanvas(ws);
+      return 1;
+    }
+    let ready = Promise.resolve();
+    if (awayOn && (!window.flow.popouts || !window.flow.onPopouts)) {
+      console.error('flow.popouts is missing (preload), so a popped-out space also stays live in the main window');
+    } else if (awayOn) {
+      ready = window.flow.popouts().then(setAway, (err) => console.error('flow: could not read which spaces are popped out', err));
+      window.flow.onPopouts(setAway);
+    }
+
+    return {
+      /* geometry app.js calls in place of its own */
+      setPan, sizeCanvas, edges, visible, toSpace, bottom, collides, contentStart, contentEnd, freeSpot, openSpot, placeAt, fillRect, ofUse,
+      reveal, fitStart, topRow, recover, zoom: (ws) => view(ws).z, edgePan, placeRoom, beside, clear, sideOf,
+      cutAt, canCut, addAt, extendRight, undoSpace, spaceUndoReady, spaceAt,
+      /* ⌘0 over the board and a two-finger double tap on bare board (app.js routes both): the space back to 100%, gliding,
+         the point under at (client px) kept where it is; at null or outside the board, the middle of the view. */
+      actualSize: (ws, at) => {
+        stopFling();
+        const { vw, vh } = size(), r = vp.getBoundingClientRect();
+        const on = !!at && at.x >= r.left && at.x < r.right && at.y >= r.top && at.y < r.bottom;
+        zoomAround(ws, 1, on ? at.x - r.left : seenW(vw) / 2, on ? at.y - r.top : vh / 2);
+        setView(ws, view(ws), true);
+        h.changed(ws);
+      },
+      /* The view glides so box (in % of the view at 100%) shows whole and as large as fits, never past 100%: the overview
+         and a group's name (owner Nov 7, image 02-03). One asked-for move, like actualSize; a box smaller than the view is
+         centred at 100%. */
+      frameTo: (ws, box, margin = 0.05) => {
+        if (!box || !(box.w > 0) || !(box.h > 0)) return;
+        stopFling();
+        const { vw, vh } = size(), sw = seenW(vw), bw = (box.w / 100) * vw, bh = (box.h / 100) * vh;
+        const z = clamp(Math.min((sw * (1 - 2 * margin)) / bw, (vh * (1 - 2 * margin)) / bh, 1), zmin(ws), ZMAX);
+        const cx = ((box.x + box.w / 2) / 100) * vw, cy = ((box.y + box.h / 2) / 100) * vh;
+        setView(ws, { x: cx - sw / z / 2, y: cy - vh / z / 2, z }, true);
+        h.changed(ws);
+      },
+      /* The view of the board on screen to a pan, panY and zoom (the arranger's), gliding when asked. */
+      glide: (ws, v, animate) => { stopFling(); const { vw, vh } = size(); setView(ws, { x: toPx(v.pan, vw), y: toPx(v.panY, vh), z: v.zoom }, animate); h.changed(ws); },
+      removeWorkspace,
+      /* The space on screen as a sheet, in % of the view (what the overview draws), and the overview's way to move over it. */
+      sheet: (ws) => ({ w: spaceEnd(ws), h: spaceBottom(ws) }), goTo,
+      /* Is this window's workspace open in a pop-out (main window only)? app.js gives it no body and no frame then. */
+      away: (ws) => wsAway(ws),
+      /* Brings forward the pop-out that holds this window's workspace. */
+      focusAway: (ws) => bringAway(ws),
+      /* Resolves once the main window knows which workspaces are popped out; app.js awaits it before building windows. */
+      ready,
+      /* Whether app.js passes release and refresh, so a popped-out workspace lives only in its pop-out. */
+      popoutsLive: awayOn,
+      /* Whether a gesture nav took (two fingers moving the board, three or four moving spaces or workspaces) still goes
+         on at event time t (performance clock): a wheel then belongs to it, not to a page under the fingers. */
+      swiping: (t) => touch.n >= 3 || (!!gest && (gest.owner === 'pan' || gest.owner === 'fingers') && t - gest.last <= GAP_MS),
+      /* The trackpad from main (touch.js): { n, t, dx, pinch, x, y } n fingers down (0 when lifted) at t epoch ms; dx,
+         when the stream has it, the touches' sideways px since the last report (MAC_NOTES 25); pinch, their spread's
+         ratio since then, at x, y; pan { dx, dy }, three fingers' travel on screen; shift, Shift held; a { swipe }
+         (macOS's own swipe) is the page's now and ignored here. */
+      fingers: (f) => {
+        if (!f) return;
+        const t = Number.isFinite(+f.t) ? touchTime(+f.t, +f.n || 0) : performance.now();
+        if (f.swipe) return;
+        fingers(Math.max(0, +f.n || 0), t, f.dx === undefined || f.dx === null ? undefined : +f.dx, +f.pinch || 0, +f.x || 0, +f.y || 0,
+          f.pan && (Number.isFinite(+f.pan.dx) || Number.isFinite(+f.pan.dy)) ? { dx: +f.pan.dx || 0, dy: +f.pan.dy || 0 } : null, !!f.shift,
+          f.step === 1 || f.step === -1 ? f.step : 0);
+      },
+      /* A page's wheel event (page.js onWheel): dx, dy in px, t epoch ms, used when the page could use it. behind: the
+         page is behind another window; the wheel reached nav from the window itself (app.js backPageWheel sends the page
+         a copy), and a sideways swipe there moves to the next space at once, whatever the page does with it: the page
+         is brought in front to scroll it sideways. So its report is not used. */
+      wheel: (w) => {
+        if (!w || w.ctrl || w.behind) return;
+        const t = Number.isFinite(+w.t) ? +w.t - performance.timeOrigin : performance.now();
+        if (pinching && t - pinching.last < GAP_MS) return;
+        take(+w.dx || 0, +w.dy || 0, t, () => !!w.used, false, true);
+      },
+      /* A page's pinch, from its preload through page.js (onPinch): x, y in this window's CSS px; t epoch ms. Only a
+         three-finger pinch zooms the space (MAC_NOTES 60) and this returns true; under two the page zooms itself and this
+         returns false (the page takes a pinch it took itself before it reaches here at all). Which a pinch is comes from
+         pinchKind, latched once: never from the count at one event alone. */
+      pinch: (p) => {
+        if (!p) return false;
+        const t = Number.isFinite(+p.t) ? +p.t - performance.timeOrigin : performance.now();
+        if (pinchKind(t) !== 'space') return false;
+        if (!touch.pinchBy) touch.pinchBy = 'wheel';
+        if (touch.pinchBy !== 'wheel') return false;
+        zoomAt((+p.deltaY || 0) * (p.deltaMode === 1 ? 16 : 1), +p.x || 0, +p.y || 0, t, 'wheel');
+        return true;
+      },
+    };
+  }
+
+  window.FlowNav = { mount, viewOf, follow, TOP };
+})();
+
