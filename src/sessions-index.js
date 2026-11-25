@@ -1,51 +1,134 @@
 'use strict';
-// Full-text index of every Claude Code transcript, for ⌘K search (B4). sessions.js runs this file in a worker
-// thread so main never blocks. It copies what was said (your prompts, Claude's replies, compaction summaries,
-// titles) out of ~/.claude/projects/*/<uuid>.jsonl into a pack in userData, one line per message, keyed by each
-// transcript's inode, size and mtime, so a transcript is read once and then only its new lines. ~/.claude is only
-// ever read.
+// The search index of everything Flow can take the owner to (⌘K, B4; Ask). sessions.js runs this file in a worker
+// thread so main never blocks.
 //
-// pack.txt holds the messages as written, pack.lc the same bytes with A-Z lowered (so offsets match), meta.runs the
-// stretches of the pack that belong to one transcript, and pack.tri one 32768-bit set per 64 KB block of the pack
-// of the three-byte sequences in it. A search reads only the blocks that hold every three bytes of a word, finds
-// it with Buffer.indexOf and, after a few hits in a transcript's stretch, jumps to its end.
+// Transcripts. It copies what was said (your prompts, the assistant's replies, compaction summaries, titles) out of
+// Claude Code's ~/.claude/projects/*/<uuid>.jsonl and Codex's ~/.codex/sessions/**/rollout-*.jsonl into a pack in
+// userData, one line per message, keyed by each transcript's inode, size and mtime, so a transcript is read once and
+// then only its new lines. ~/.claude and ~/.codex are only ever read. pack.txt holds the messages as written, pack.lc
+// the same bytes with A-Z lowered (so offsets match), meta.runs the stretches of the pack that belong to one
+// transcript, and pack.trp which of the pack's 64 KB blocks hold each three-byte sequence (32768 hashes of them), in
+// pages of 256 blocks: for each hash, 32 bytes of bits, so a word's blocks are read in a few small reads. ⌘K's search
+// reads only the blocks that hold every three bytes of a word, finds it with Buffer.indexOf and, after a few hits in a
+// transcript's stretch, jumps to its end. units.bin (search/units.js) says, for every piece of every message, the
+// transcript line it came from (byte offset, uuid, time, which of your prompts it follows), so Ask can open the exact
+// turn. Transcripts are watched, and a new turn is searchable a few milliseconds after Claude writes it.
+//
+// The rest (search/live.js): Flow's workspaces, windows, notes, pages (and their text once loaded), files Flow opened,
+// the scrollback of open terminals, and the digests s-digest writes of each conversation's segments.
+//
+// query() ranks units by words (BM25 over the pack and the rest) and, when s-embed's vector store
+// (search/vectors.js) is in the build, by vectors too, fused.
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { parentPort, workerData, threadId } = require('worker_threads');
+const { Units, UnitsWriter, pieces, wordsIn, uuidBytes, REC } = require('./search/units');
+const { Postings, stem, STOP: WORD_STOP } = require('./search/postings');
+const { Live, excerpt } = require('./search/live');
+const { lines, MAX_TEXT } = require('./search/transcript');
 
-const V = 3;
+const V = 4;
 const CHUNK = 16 * 1024 * 1024;
-const HEAD = 4096;
-const MAX_TEXT = 50000;
+// Addendum C: each sentence of a prompt of yours (P) and of the assistant's final message of a turn (W) is a unit of
+// its own, pointing into its message's bytes in the pack (no copy of the text), for the answer built of sentences.
+const PROMPT_SENTENCE = 0x50;
+const FINAL_SENTENCE = 0x57;
+const isSentence = (k) => k === PROMPT_SENTENCE || k === FINAL_SENTENCE;
+const SENTENCE_MAX = 400;
+
+/* The sentences of a message's text (whitespace already collapsed) as [from, to) character ranges: cut where a line
+   ended (breaks; also a written \\n, from text that was JSON in JSON), after . ! or ? where the next word starts like
+   a sentence, and before a list's dash, star or number; longer than SENTENCE_MAX, at a comma or a space; code between
+   ``` fences is no sentence, nor is anything of fewer than three words. */
+function sentencesOf(text, breaks) {
+  const fenced = [];
+  for (let i = text.indexOf('```'); i >= 0;) {
+    const j = text.indexOf('```', i + 3);
+    fenced.push([i, j < 0 ? text.length : j + 3]);
+    i = j < 0 ? -1 : text.indexOf('```', j + 3);
+  }
+  const cuts = [0];
+  const re = /[.!?]+["')\]]*\s+(?=[A-Z0-9"'(\[`*#>_-])|\s(?=(?:[-*•]|\d{1,2}[.)])\s)/g;
+  for (const m of text.matchAll(re)) cuts.push(m.index + m[0].length);
+  for (const b of breaks || []) cuts.push(b);
+  for (const m of text.matchAll(/\\n/g)) cuts.push(m.index, m.index + 2);
+  for (const [x, y] of fenced) cuts.push(x, y);
+  cuts.push(text.length);
+  cuts.sort((x, y) => x - y);
+  const out = [];
+  for (let c = 0; c + 1 < cuts.length; c++) {
+    let a = cuts[c];
+    const b = cuts[c + 1];
+    while (a < b) {
+      let e = b;
+      if (e - a > SENTENCE_MAX) {
+        const cut = Math.max(text.lastIndexOf(', ', a + SENTENCE_MAX), text.lastIndexOf('; ', a + SENTENCE_MAX));
+        e = cut > a + SENTENCE_MAX / 2 ? cut + 1 : text.lastIndexOf(' ', a + SENTENCE_MAX) > a ? text.lastIndexOf(' ', a + SENTENCE_MAX) : a + SENTENCE_MAX;
+      }
+      let s = a;
+      while (s < e && /\s/.test(text[s])) s++;
+      let t = e;
+      while (t > s && /\s/.test(text[t - 1])) t--;
+      if (t > s && !fenced.some(([x, y]) => s < y && t > x) && text.slice(s, t).split(' ').length >= 3) out.push([s, t]);
+      a = e;
+    }
+  }
+  return out;
+}
+
+// a digest is one unit (its prompt, outcome, facts and time are matched together): up to 4000 characters
+const MAX_DIGEST = 16384;
+const DIGEST_CHARS = 4000;
 const PER_RUN = 8;
 const BLOCK = 64 * 1024;
-const TRI = 4096;
+const HASHES = 32768;
+const PAGE_BLOCKS = 256;
+const ROW = PAGE_BLOCKS / 8;
+const PAGE = HASHES * ROW;
 const SAVE_EVERY = 2000;
 const REFRESH_AFTER = 3000;
 const REFRESH_BUDGET = 500;
 const KEEP_MS = Number(workerData.keepMs) || 60000;
+// Unit numbers are taken from blocks this big, each written down before its first number is given, so a number is
+// never given twice, also after a crash.
+const NUMBERS = 10000;
 // The first build reads every transcript once (tens of GB on the Mac): it runs at a quarter of one core and at most
 // 64 MB/s of reads, so the Mac stays quiet. Later updates read only new lines and run at full speed.
 const GENTLE_SHARE = 0.25;
 const GENTLE_RATE = 64 * 1024 * 1024;
 const UUID_FILE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
-const META_TEXT = /^(<command-name>|<command-message>|<command-args>|<local-command-stdout>|<local-command-stderr>|<system-reminder>|<bash-input>|<bash-stdout>|<bash-stderr>|Caveat: |\[Request interrupted)/;
+const CODEX_FILE = /^rollout-.*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
 const KIND = { u: 'you', a: 'claude', s: 'summary', t: 'title' };
+const ROLE = { u: 'user', a: 'assistant', s: 'summary', t: 'title' };
 const WEIGHT = { t: 5, u: 4, h: 4, s: 3, a: 2, f: 2 };
-const B = (s) => Buffer.from(s);
-const ROLE_USER = B('"role":"user"');
-const ROLE_ASSISTANT = B('"role":"assistant"');
-const TOOL_RESULT = B('"tool_use_id"');
-const TEXT_BLOCK = B('"type":"text"');
-const OTHER_TYPES = [B('"type":"summary"'), B('"type":"custom-title"'), B('"type":"ai-title"')];
 
 const root = workerData.root;
+const codexRoot = workerData.codexRoot || '';
+const stateFile = workerData.stateFile || '';
+// the machine whose transcripts root and codexRoot are, named in results when the index serves another (ASK.md
+// Addendum D: the index on the VM, Flow on the Mac); '' when it is the machine Flow runs on
+const HOST = workerData.host || '';
+// more Claude folders (projects/<folder>/<uuid>.jsonl), each the copy of another machine's (its host): read and watched
+// like root, their conversations named with that host in results
+const ROOTS = (Array.isArray(workerData.roots) ? workerData.roots : []).filter((r) => r && (typeof r.dir === 'string' || typeof r.codex === 'string'))
+  .map((r) => ({ dir: r.dir || '', codex: r.codex || '', host: String(r.host || '') }));
+// workerData.vectors false: no vector store; workerData.live false: no workspaces, notes, pages, files or terminals (a
+// worker that only answers ⌘K's word search, while Ask's index runs on another machine)
+const LIVE = workerData.live !== false;
+// workerData.ask false: ⌘K's session search alone (the pack and its block sets), no unit table, word index or sentences
+// (Flow on the Mac while Ask's index runs on the VM: nothing of Ask in the Mac's memory)
+const ASK = workerData.ask !== false;
+let tmux = workerData.tmux || null;
 const dir = workerData.cacheDir;
 const PACK = path.join(dir, 'pack.txt');
 const LC = path.join(dir, 'pack.lc');
-const TRIS = path.join(dir, 'pack.tri');
+const TRIS = path.join(dir, 'pack.trp');
 const META = path.join(dir, 'meta.json');
+const UNITS = path.join(dir, 'units.bin');
+const NUMS = path.join(dir, 'numbers.json');
+const WORDS = path.join(dir, 'words');
 const TMP = `.${process.pid}-${threadId}.tmp`;   // this thread's own temp names
 
 let meta = null;
@@ -53,8 +136,13 @@ const status = { sessions: 0, pending: 0, built: false };
 const byNo = new Map();
 let packFd = null;
 let lcFd = null;
-let tri = Buffer.alloc(0);
-let triDirty = Infinity;
+let readFd = null;
+let units = null;
+let postings = null;
+let live = null;
+let reserved = 0;
+let triFd = null;
+let page = null;   // the page of blocks being written: { no, buf, dirty }
 let refreshing = null;
 let lastRefresh = 0;
 // A search inside REFRESH_AFTER of the last refresh answers from what that refresh saw; changes since then (a session
@@ -71,9 +159,9 @@ const threadCpu = () => {
   const u = typeof process.threadCpuUsage === 'function' ? process.threadCpuUsage() : process.cpuUsage();
   return (u.user + u.system) / 1000;
 };
-const pacing = { on: false, cpu: 0, wall: 0, bytes: 0 };
-async function pace(bytes) {
-  if (!pacing.on) return;
+const pacing = { cpu: 0, wall: 0, bytes: 0 };
+async function pace(bytes, gentle) {
+  if (!gentle) return;
   pacing.bytes += bytes;
   const wall = Date.now() - pacing.wall;
   const wait = Math.max((threadCpu() - pacing.cpu) / GENTLE_SHARE - wall, (pacing.bytes / GENTLE_RATE) * 1000 - wall, 0);
@@ -83,7 +171,43 @@ async function pace(bytes) {
   pacing.bytes = 0;
 }
 
-const fresh = () => ({ v: V, root, packBytes: 0, deadBytes: 0, nextNo: 1, files: {}, runs: [], blocks: [] });
+/* Changes to the index: one at a time for each transcript (its reads in order), any number of transcripts at once (each
+   append is whole), so the conversation being written never waits behind the paced first read of another; a
+   compaction alone, once the others are done. A search never waits on any of them. */
+const chains = new Map();   // transcript (or digests key) -> its last change
+let active = 0;
+let alone = null;
+async function locked(key, fn) {
+  while (alone) await alone;
+  active += 1;
+  const run = (chains.get(key) || Promise.resolve()).then(fn);
+  const tail = run.catch(() => {});
+  chains.set(key, tail);
+  try {
+    return await run;
+  } finally {
+    active -= 1;
+    if (chains.get(key) === tail) chains.delete(key);
+  }
+}
+async function lockedAlone(fn) {
+  while (alone) await alone;
+  let done;
+  alone = new Promise((r) => {
+    done = r;
+  });
+  try {
+    while (active > 0) await new Promise((r) => setTimeout(r, 10));
+    return await fn();
+  } finally {
+    alone = null;
+    done();
+  }
+}
+
+const fresh = () => ({ v: V, root, codexRoot, gen: crypto.randomBytes(9).toString('base64url'), packBytes: 0, deadBytes: 0, nextNo: 1, nextUnit: 1, units: 0, words: 0, files: {}, runs: [], blocks: [], segs: [], deadNos: [] });
+// units gone one by one (a digest replaced) while their transcript stays: until the next compaction
+let deadNos = new Set();
 const tick = () => new Promise((r) => setImmediate(r));
 const lower = (s) => s.replace(/[A-Z]+/g, (m) => m.toLowerCase());
 const sizeOf = (file) => {
@@ -95,18 +219,35 @@ const sizeOf = (file) => {
   }
 };
 
+/* A new unit number. */
+function nextUnit() {
+  if (meta.nextUnit >= reserved) {
+    reserved = meta.nextUnit + NUMBERS;
+    fs.writeFileSync(NUMS + TMP, JSON.stringify({ gen: meta.gen, next: reserved }));
+    fs.renameSync(NUMS + TMP, NUMS);
+  }
+  return meta.nextUnit++;
+}
+
 // ---------- three-byte block sets ----------
 
 const hash3 = (a, b, c) => Math.imul((a << 16) | (b << 8) | c, -1640531535) >>> 17;
 
-function blockSet(b) {
-  const need = (b + 1) * TRI;
-  if (tri.length < need) {
-    const grown = Buffer.alloc(Math.max(need, tri.length * 2, 64 * TRI));
-    tri.copy(grown);
-    tri = grown;
-  }
-  if (b < triDirty) triDirty = b;
+/* The page that holds block b, read from pack.trp (zeros past its end); the page open before it is written first. */
+function pageOf(b) {
+  const no = Math.floor(b / PAGE_BLOCKS);
+  if (page && page.no === no) return page;
+  writePage();
+  const buf = Buffer.alloc(PAGE);
+  if (sizeOf(TRIS) >= (no + 1) * PAGE) fs.readSync(triFd, buf, 0, PAGE, no * PAGE);
+  page = { no, buf, dirty: false };
+  return page;
+}
+
+function writePage() {
+  if (!page || !page.dirty) return;
+  fs.writeSync(triFd, page.buf, 0, PAGE, page.no * PAGE);
+  page.dirty = false;
 }
 
 /* Adds the complete lines in lc (which start at pack offset at) to the block sets, opening a new block when the
@@ -120,20 +261,20 @@ function addBlocks(lc, at) {
     const start = at + s;
     if (!blocks.length || (start > blocks[blocks.length - 1] && start + (e + 1 - s) - blocks[blocks.length - 1] > BLOCK)) blocks.push(start);
     const b = blocks.length - 1;
-    blockSet(b);
-    const base = b * TRI;
-    for (let i = s; i + 2 < e; i++) {
-      const h = hash3(lc[i], lc[i + 1], lc[i + 2]);
-      tri[base + (h >>> 3)] |= 1 << (h & 7);
-    }
+    const pg = pageOf(b);
+    const j = b % PAGE_BLOCKS;
+    const byte = j >> 3;
+    const bit = 1 << (j & 7);
+    for (let i = s; i + 2 < e; i++) pg.buf[hash3(lc[i], lc[i + 1], lc[i + 2]) * ROW + byte] |= bit;
+    pg.dirty = true;
     s = e + 1;
   }
 }
 
 function rebuildBlocks() {
   meta.blocks = [];
-  tri = Buffer.alloc(0);
-  triDirty = 0;
+  page = null;
+  fs.ftruncateSync(triFd, 0);
   const fd = fs.openSync(LC, 'r');
   try {
     const buf = Buffer.allocUnsafe(CHUNK);
@@ -149,20 +290,10 @@ function rebuildBlocks() {
   } finally {
     fs.closeSync(fd);
   }
+  writePage();
 }
 
-function saveBlocks() {
-  const n = meta.blocks.length;
-  if (triDirty >= n) return;
-  const fd = fs.openSync(TRIS, fs.existsSync(TRIS) ? 'r+' : 'w');
-  try {
-    fs.writeSync(fd, tri, triDirty * TRI, (n - triDirty) * TRI, triDirty * TRI);
-    fs.ftruncateSync(fd, n * TRI);
-  } finally {
-    fs.closeSync(fd);
-  }
-  triDirty = Infinity;
-}
+const saveBlocks = writePage;
 
 function load() {
   fs.mkdirSync(dir, { recursive: true });
@@ -172,32 +303,59 @@ function load() {
   } catch (e) {
     if (e.code !== 'ENOENT') console.warn(`[flow] session index: starting over, ${META} was unreadable: ${e.message}`);
   }
-  if (!m || m.v !== V || m.root !== root || sizeOf(PACK) < m.packBytes || sizeOf(LC) < m.packBytes) {
+  let u = null;
+  if (m && m.v === V && m.root === root && (m.codexRoot || '') === codexRoot && sizeOf(PACK) >= m.packBytes && sizeOf(LC) >= m.packBytes) u = Units.load(UNITS, m.units);
+  let p = u ? new Postings(WORDS, m.segs, alive) : null;
+  if (p && p.broken) {
+    console.warn(`[flow] session index: starting over, a word index segment in ${WORDS} is missing`);
+    p.close();
+    p = null;
+    u = null;
+  }
+  if (!u) {
     m = fresh();
+    u = new Units(UNITS);
     fs.writeFileSync(PACK, '');
     fs.writeFileSync(LC, '');
+    fs.writeFileSync(UNITS, '');
+    fs.rmSync(WORDS, { recursive: true, force: true });
+    p = new Postings(WORDS, [], alive);
   } else {
     // Lines appended after the last save are dropped; their transcripts are read again from the saved offsets.
     fs.truncateSync(PACK, m.packBytes);
     fs.truncateSync(LC, m.packBytes);
   }
   meta = m;
+  units = u;
+  postings = p;
+  try {
+    const n = JSON.parse(fs.readFileSync(NUMS, 'utf8'));
+    if (n && n.gen === meta.gen && n.next > meta.nextUnit) meta.nextUnit = n.next;
+  } catch (e) {
+    if (e.code !== 'ENOENT' && !(e instanceof SyntaxError)) throw e;
+  }
+  reserved = 0;
   status.built = Object.keys(meta.files).length > 0;
-  // Until the first listing ends, the saved index says how many transcripts there are.
-  status.sessions = Object.keys(meta.files).length;
+  // Until the first listing ends, the saved index says how many transcripts there are (not counting digests).
+  status.sessions = Object.values(meta.files).filter((f) => !f.digest).length;
   status.pending = 0;
   byNo.clear();
   for (const f of Object.values(meta.files)) byNo.set(f.no, f);
-  tri = Buffer.alloc(0);
-  triDirty = Infinity;
-  if (sizeOf(TRIS) === meta.blocks.length * TRI) {
-    if (meta.blocks.length) tri = fs.readFileSync(TRIS);
-  } else {
-    rebuildBlocks();
-    saveBlocks();
-  }
+  deadNos = new Set(meta.deadNos || []);
+  if (triFd != null) fs.closeSync(triFd);
+  triFd = fs.openSync(TRIS, fs.existsSync(TRIS) ? 'r+' : 'w+');
+  page = null;
+  if (sizeOf(TRIS) !== Math.ceil(meta.blocks.length / PAGE_BLOCKS) * PAGE) rebuildBlocks();
   packFd = fs.openSync(PACK, 'a');
   lcFd = fs.openSync(LC, 'a');
+  readFd = fs.openSync(PACK, 'r');
+  // the units after the last written word segment are taken into the word index again
+  const from = postings.written;
+  for (let r = 0; r < units.n; r++) if (units.no[r] > from && !isSentence(units.kind[r]) && byNo.has(units.fileNo[r]) && !deadNos.has(units.no[r])) postings.add(units.no[r], readPiece(r));
+  // what only a loaded page could say is kept through a rebuild of the index, under new numbers
+  live = new Live({ dir, gen: meta.gen, nextNo: nextUnit, onAdded: vecAdded, onDropped: vecDropped, onIndexed: (kind, count) => announce(kind, count) });
+  for (const no of live.units.keys()) if (no >= meta.nextUnit) meta.nextUnit = no + 1;
+  for (const g of live.ghosts.values()) for (const no of g.values()) if (no >= meta.nextUnit) meta.nextUnit = no + 1;
 }
 
 function save(force) {
@@ -205,90 +363,49 @@ function save(force) {
   if (!force && now - savedAt < SAVE_EVERY) return;
   savedAt = now;
   saveBlocks();
+  units.save();
+  if (postings.flush(force && postings.deltaUnits >= 512)) meta.segs = postings.meta;
+  meta.units = units.n;
+  meta.deadNos = [...deadNos];
   const tmp = META + TMP;
   fs.writeFileSync(tmp, JSON.stringify(meta));
   fs.renameSync(tmp, META);
+  postings.sweep();
+  live.save(force);
 }
 
+/* A transcript that is gone or was rewritten: its stretches of the pack and its units are dead from now on (and its
+   digests, which point into it). */
 function drop(file) {
   const f = meta.files[file];
   if (!f) return;
+  const nos = rowsOf(f.no).map((r) => units.no[r]);
   meta.deadBytes += f.bytes;
   byNo.delete(f.no);
   delete meta.files[file];
+  ids = null;
+  if (f.digest) digestRowsOf.delete(f.id);
+  if (nos.length) vecDropped(nos);
+  if (!f.digest && !fileById(f.id) && meta.files[digestKey(f.id)]) drop(digestKey(f.id));
 }
 
-// ---------- reading transcripts ----------
-
-function clean(raw) {
-  let text = String(raw || '').trim();
-  if (!text || META_TEXT.test(text)) return '';
-  const mate = text.match(/^<teammate-message\b[^>]*>([\s\S]*?)(<\/teammate-message>|$)/);
-  if (mate) text = mate[1];
-  return text;
-}
-
-function texts(content) {
-  if (typeof content === 'string') return [content];
-  if (!Array.isArray(content)) return [];
-  return content.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text);
-}
-
-function push(out, kind, raw) {
-  let text = String(raw || '').replace(/\s+/g, ' ').trim();
-  if (!text) return;
-  if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT);
-  out.push(`${kind}\t${text}\n`);
-}
-
-function take(o, f, out) {
-  if (!f.cwd && typeof o.cwd === 'string') f.cwd = o.cwd;
-  if (o.type === 'summary') return push(out, 's', o.summary);
-  if (o.type === 'custom-title') return push(out, 't', o.customTitle);
-  if (o.type === 'ai-title') return push(out, 't', o.aiTitle);
-  const m = o.message;
-  if (!m) return;
-  if (o.type === 'user') {
-    if (o.isCompactSummary) return push(out, 's', texts(m.content).join(' '));
-    if (o.isMeta || o.toolUseResult !== undefined) return;
-    for (const t of texts(m.content)) push(out, 'u', clean(t));
-  } else if (o.type === 'assistant') {
-    for (const t of texts(m.content)) push(out, 'a', t);
+/* The unit rows of one transcript, in order: each run of the pack says the row its units start at. */
+function rowsOf(no) {
+  const runs = meta.runs;
+  const out = [];
+  for (let i = 0; i < runs.length; i++) {
+    if (runs[i][1] !== no) continue;
+    const e = i + 1 < runs.length ? runs[i + 1][2] : units.n;
+    for (let r = runs[i][2]; r < e; r++) out.push(r);
   }
+  return out;
 }
 
-/* Most of a transcript is tool output. Cheap byte tests skip those lines before JSON.parse ever sees them. */
-function wanted(line) {
-  const head = line.subarray(0, HEAD);
-  if (head.indexOf(ROLE_USER) >= 0) return head.indexOf(TOOL_RESULT) < 0;
-  if (head.indexOf(ROLE_ASSISTANT) >= 0) return line.indexOf(TEXT_BLOCK) >= 0;
-  return OTHER_TYPES.some((t) => head.indexOf(t) >= 0);
-}
-
-function lines(data, end, f, out, bad) {
-  let s = 0;
-  while (s < end) {
-    let e = data.indexOf(10, s);
-    if (e < 0 || e > end) e = end;
-    if (e - s > 2 && data[s] === 0x7b) {
-      const line = data.subarray(s, e);
-      if (wanted(line)) {
-        let o = null;
-        try {
-          o = JSON.parse(line.toString('utf8'));
-        } catch (err) {
-          bad.n += 1;
-        }
-        if (o) take(o, f, out);
-      }
-    }
-    s = e + 1;
-  }
-}
-
+/* Writes the messages to the pack and their pieces to the unit table; the new unit numbers. */
 function append(out, f) {
-  if (!out.length) return;
-  const text = out.join('');
+  if (!out.length) return [];
+  const strs = out.map((x) => `${x.kind}\t${x.text}\n`);
+  const text = strs.join('');
   const orig = Buffer.from(text);
   const lc = Buffer.from(lower(text));
   if (lc.length !== orig.length) throw new Error('session index: lowering changed the byte length');
@@ -296,27 +413,84 @@ function append(out, f) {
   fs.writeSync(lcFd, lc);
   addBlocks(lc, meta.packBytes);
   const last = meta.runs[meta.runs.length - 1];
-  if (!last || last[1] !== f.no) meta.runs.push([meta.packBytes, f.no]);
+  if (!last || last[1] !== f.no) meta.runs.push([meta.packBytes, f.no, units.n]);
+  const nos = [];
+  let at = 0;
+  // the assistant's last text of each turn in this batch: its final message so far (Addendum C's sentences)
+  const finals = new Set();
+  const lastOf = new Map();
+  out.forEach((x, i) => {
+    if (x.kind === 'a') lastOf.set(x.turn, i);
+  });
+  for (const i of lastOf.values()) finals.add(i);
+  out.forEach((x, i) => {
+    const len = Buffer.byteLength(strs[i]);
+    if (!ASK) {
+      at += len;
+      return;
+    }
+    const uuid = uuidBytes(x.uuid);
+    let part = 0;
+    for (const [s, e] of pieces(orig, at + 2, at + len - 1, x.kind === 'd' ? MAX_DIGEST : undefined)) {
+      const no = nextUnit();
+      const words = wordsIn(orig, s, e);
+      units.push({ start: meta.packBytes + s, len: e - s, src: x.src, at: x.at, file: f.no, no, turn: x.turn, words, part: part++, kind: x.kind.charCodeAt(0), uuid });
+      postings.add(no, orig.toString('utf8', s, e));
+      meta.words += words;
+      meta.pieces = (meta.pieces || 0) + 1;
+      nos.push(no);
+    }
+    // the owner's own words: a prompt, not a notice or a teammate's message
+    const said = x.kind === 'u' && !x.notice && !x.mate;
+    if (said || (x.kind === 'a' && finals.has(i))) {
+      if (x.kind === 'a') {
+        // a newer text of the same turn: the one before was not its final message after all
+        if (f.fin && f.fin.turn === x.turn && f.fin.nos.length) {
+          for (const no of f.fin.nos) deadNos.add(no);
+          vecDropped(f.fin.nos);
+        }
+        f.fin = { turn: x.turn, nos: [] };
+      }
+      let k = 0;
+      let byte = at + 2;
+      let char = 0;
+      for (const [from, to] of sentencesOf(x.text, x.breaks)) {
+        byte += Buffer.byteLength(x.text.slice(char, from));
+        const len2 = Buffer.byteLength(x.text.slice(from, to));
+        char = from;
+        const no = nextUnit();
+        units.push({ start: meta.packBytes + byte, len: len2, src: x.src, at: x.at, file: f.no, no, turn: x.turn, words: wordsIn(orig, byte, byte + len2), part: k++,
+          kind: said ? PROMPT_SENTENCE : FINAL_SENTENCE, uuid });
+        meta.sentences = (meta.sentences || 0) + 1;
+        if (x.kind === 'a') f.fin.nos.push(no);
+        nos.push(no);
+      }
+    }
+    at += len;
+  });
   meta.packBytes += orig.length;
   f.bytes += orig.length;
+  return nos;
 }
 
-async function indexFile({ id, file, st }) {
+async function indexFile({ id, file, st, codex, host }, gentle) {
   let f = meta.files[file];
   if (!f || f.ino !== st.ino || st.size < f.offset) {
     if (f) drop(file);
-    f = { no: meta.nextNo++, id, ino: st.ino, size: 0, mtimeMs: 0, offset: 0, bytes: 0, cwd: '' };
+    f = { no: meta.nextNo++, id, ino: st.ino, size: 0, mtimeMs: 0, offset: 0, bytes: 0, cwd: '', turns: 0, ...(codex ? { codex: 1 } : {}), ...(host ? { host } : {}) };
     meta.files[file] = f;
     byNo.set(f.no, f);
+    ids = null;
   }
+  const nos = [];
   const fh = await fs.promises.open(file, 'r');
   try {
-    const buf = Buffer.allocUnsafe(CHUNK);
+    const buf = gentle && st.size - f.offset > 1024 * 1024 ? bigBuffer() : Buffer.allocUnsafe(Math.min(CHUNK, Math.max(64 * 1024, st.size - f.offset)));
     let readAt = f.offset;
     let carry = null;
     const bad = { n: 0 };
     while (readAt < st.size) {
-      const { bytesRead } = await fh.read(buf, 0, Math.min(CHUNK, st.size - readAt), readAt);
+      const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, st.size - readAt), readAt);
       if (!bytesRead) break;
       const data = carry ? Buffer.concat([carry, buf.subarray(0, bytesRead)]) : buf.subarray(0, bytesRead);
       const start = readAt - (carry ? carry.length : 0);
@@ -327,11 +501,26 @@ async function indexFile({ id, file, st }) {
         continue;
       }
       const out = [];
-      lines(data, end, f, out, bad);
-      append(out, f);
+      lines(data, end, f, out, bad, start);
+      const added = append(out, f);
+      // the vector store hears of a unit the moment words can find it, told whether it is new or an old line read now
+      // (a first read, a copy of another machine's history): new ones are embedded at once, old ones with the backlog
+      if (added.length) {
+        const since = Date.now() - FRESH_AGE;
+        const young = [];
+        const old = [];
+        for (const no of added) {
+          const r = units.row(no);
+          const at = r >= 0 && units.atSec[r] ? units.atSec[r] * 1000 : st.mtimeMs;
+          (at >= since ? young : old).push(no);
+        }
+        if (young.length) vecAdded(young, true);
+        if (old.length) vecAdded(old, false);
+      }
+      for (const no of added) nos.push(no);
       f.offset = start + end + 1;
       carry = end + 1 < data.length ? Buffer.from(data.subarray(end + 1)) : null;
-      await pace(bytesRead);
+      await pace(bytesRead, gentle);
     }
     if (bad.n) console.warn(`[flow] session index: skipped ${bad.n} unreadable line(s) in ${file}`);
   } finally {
@@ -340,24 +529,81 @@ async function indexFile({ id, file, st }) {
   // A last line still being written stays unread (offset stops before it) and is read with the next change.
   f.size = st.size;
   f.mtimeMs = st.mtimeMs;
+  return nos;
+}
+
+/* One 16 MB buffer for the paced reads of a refresh (one transcript at a time), let go when the refresh ends. */
+let big = null;
+const bigBuffer = () => big || (big = Buffer.allocUnsafe(CHUNK));
+
+/* Reads what is new in one transcript (under the lock, from a fresh stat), tells the vector store and Flow. */
+function indexOne(w, gentle) {
+  return locked(w.file, async () => {
+    let st;
+    try {
+      st = await fs.promises.stat(w.file);
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      drop(w.file);
+      return 0;
+    }
+    const f = meta.files[w.file];
+    if (f && f.ino === st.ino && f.size === st.size && f.mtimeMs === st.mtimeMs) return 0;
+    let nos;
+    try {
+      nos = await indexFile({ ...w, st }, gentle);
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      drop(w.file);
+      return 0;
+    }
+    if (nos.length) announce('turn', nos.length, { sessions: [w.id], files: [w.file] });
+    return nos.length;
+  });
 }
 
 async function listTranscripts() {
-  const projects = path.join(root, 'projects');
-  let dirs;
-  try {
-    dirs = await fs.promises.readdir(projects, { withFileTypes: true });
-  } catch (e) {
-    if (e.code === 'ENOENT') return [];
-    throw e;
-  }
   const found = [];
-  await Promise.all(dirs.filter((d) => d.isDirectory()).map(async (d) => {
-    for (const name of await fs.promises.readdir(path.join(projects, d.name))) {
-      const m = UUID_FILE.exec(name);
-      if (m) found.push({ id: m[1].toLowerCase(), file: path.join(projects, d.name, name) });
+  for (const { dir: top, host } of [{ dir: root, host: '' }, ...ROOTS.filter((r) => r.dir)]) {
+    const projects = path.join(top, 'projects');
+    let dirs;
+    try {
+      dirs = await fs.promises.readdir(projects, { withFileTypes: true });
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      dirs = [];
     }
-  }));
+    await Promise.all(dirs.filter((d) => d.isDirectory()).map(async (d) => {
+      let names;
+      try {
+        names = await fs.promises.readdir(path.join(projects, d.name));
+      } catch (e) {
+        if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return;   // removed while listing
+        throw e;
+      }
+      for (const name of names) {
+        const m = UUID_FILE.exec(name);
+        if (m) found.push({ id: m[1].toLowerCase(), file: path.join(projects, d.name, name), ...(host ? { host } : {}) });
+      }
+    }));
+  }
+  for (const { codex: croot, host } of [{ codex: codexRoot, host: '' }, ...ROOTS.filter((r) => r.codex)]) {
+    if (!croot) continue;
+    for (const sub of ['sessions', 'archived_sessions']) {
+      const top = path.join(croot, sub);
+      let names;
+      try {
+        names = await fs.promises.readdir(top, { recursive: true });
+      } catch (e) {
+        if (e.code === 'ENOENT') continue;
+        throw e;
+      }
+      for (const rel of names) {
+        const m = CODEX_FILE.exec(path.basename(rel));
+        if (m) found.push({ id: m[1].toLowerCase(), file: path.join(top, rel), codex: true, ...(host ? { host } : {}) });
+      }
+    }
+  }
   return found;
 }
 
@@ -403,9 +649,10 @@ async function readHistory() {
     if (!o || !o.sessionId || typeof o.display !== 'string') continue;
     const id = String(o.sessionId).toLowerCase();
     let h = hist.map.get(id);
-    if (!h) hist.map.set(id, (h = { cwd: o.project || '', parts: [], lc: '', last: 0 }));
+    if (!h) hist.map.set(id, (h = { cwd: o.project || '', parts: [], lc: '', last: 0, title: '' }));
     const t = o.display.replace(/\s+/g, ' ').trim();
     if (t) h.parts.push(t);
+    if (t && !h.title && !t.startsWith('/')) h.title = t.slice(0, 200);
     if (o.timestamp > h.last) h.last = o.timestamp;
     h.lc = '';
   }
@@ -413,47 +660,48 @@ async function readHistory() {
 }
 
 async function refreshNow(gentle) {
+  // watched before the listing: a transcript written after it is seen by a watcher, one written before is listed
+  watch();
   const [files] = await Promise.all([listTranscripts(), readHistory()]);
   const seen = new Set();
   const work = [];
-  for (const { id, file } of files) {
-    seen.add(file);
+  for (const w of files) {
+    seen.add(w.file);
     let st;
     try {
-      st = await fs.promises.stat(file);
+      st = await fs.promises.stat(w.file);
     } catch (e) {
       if (e.code === 'ENOENT') continue;
       throw e;
     }
-    const f = meta.files[file];
+    const f = meta.files[w.file];
     if (f && f.ino === st.ino && f.size === st.size && f.mtimeMs === st.mtimeMs) continue;
-    work.push({ id, file, st });
+    work.push({ ...w, mtimeMs: st.mtimeMs });
   }
-  for (const file of Object.keys(meta.files)) if (!seen.has(file)) drop(file);
-  work.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
+  await Promise.all(Object.keys(meta.files).filter((file) => !seen.has(file) && !meta.files[file].digest && !meta.files[file].ingested).map((file) => locked(file, () => drop(file))));
+  work.sort((a, b) => b.mtimeMs - a.mtimeMs);
   status.sessions = files.length;
   status.pending = work.length;
-  pacing.on = gentle || !status.built;
+  const slow = (gentle || !status.built) && workerData.pace !== false;
   pacing.cpu = threadCpu();
   pacing.wall = Date.now();
   pacing.bytes = 0;
   for (const w of work) {
-    try {
-      await indexFile(w);
-    } catch (e) {
-      if (e.code !== 'ENOENT') throw e;
-      drop(w.file);
-    }
+    await indexOne(w, slow);
     status.pending -= 1;
     save(false);
-    await pace(0);
+    await pace(0, slow);
     await tick();
   }
-  pacing.on = false;
   status.built = true;
+  big = null;
   save(true);
-  const live = byNo.size;
-  if ((meta.deadBytes > 64 * 1024 * 1024 && meta.deadBytes > meta.packBytes * 0.3) || meta.runs.length > 4 * live + 1000) await compact();
+  if (lookAgain) {
+    lookAgain = false;
+    setImmediate(() => refresh().catch((e) => console.error(`[flow] session index: ${e.stack || e}`)));
+  }
+  const n = byNo.size;
+  if ((meta.deadBytes > 64 * 1024 * 1024 && meta.deadBytes > meta.packBytes * 0.3) || meta.runs.length > 4 * n + 1000 || deadNos.size > 50000) await compact();
 }
 
 function refresh(gentle) {
@@ -467,521 +715,112 @@ function refresh(gentle) {
   return refreshing;
 }
 
-/* Rewrites both packs with each live transcript's stretches together and the dropped ones gone. Never while a
-   search reads them. */
-async function compact() {
-  while (searches > 0) await new Promise((r) => setTimeout(r, 50));
-  compacting = (async () => {
-    const ends = meta.runs.map((r, i) => (i + 1 < meta.runs.length ? meta.runs[i + 1][0] : meta.packBytes));
-    const byFile = new Map();
-    meta.runs.forEach((r, i) => {
-      if (!byNo.has(r[1])) return;
-      if (!byFile.has(r[1])) byFile.set(r[1], []);
-      byFile.get(r[1]).push([r[0], ends[i]]);
-    });
-    const runs = [];
-    let at = 0;
-    const copies = [[PACK, PACK + TMP], [LC, LC + TMP]].map(([from, to]) => ({ from: fs.openSync(from, 'r'), to: fs.openSync(to, 'w'), name: to }));
-    try {
-      const buf = Buffer.allocUnsafe(CHUNK);
-      for (const [no, parts] of byFile) {
-        const start = at;
-        for (const [s, e] of parts) {
-          for (let p = s; p < e; p += CHUNK) {
-            const n = Math.min(CHUNK, e - p);
-            for (const c of copies) {
-              fs.readSync(c.from, buf, 0, n, p);
-              fs.writeSync(c.to, buf, 0, n);
-            }
-            at += n;
-          }
-        }
-        runs.push([start, no]);
-        await tick();
-      }
-    } finally {
-      for (const c of copies) {
-        fs.closeSync(c.from);
-        fs.closeSync(c.to);
-      }
-    }
-    fs.closeSync(packFd);
-    fs.closeSync(lcFd);
-    fs.renameSync(PACK + TMP, PACK);
-    fs.renameSync(LC + TMP, LC);
-    packFd = fs.openSync(PACK, 'a');
-    lcFd = fs.openSync(LC, 'a');
-    meta.packBytes = at;
-    meta.deadBytes = 0;
-    meta.runs = runs;
-    rebuildBlocks();
-    save(true);
-  })().finally(() => {
-    compacting = null;
-  });
-  return compacting;
-}
-
-// ---------- search ----------
-
-/* Up to 70 characters before the match and 150 after, with … where the message goes on. */
-function around(text, at, len) {
-  const from = Math.max(0, at - 70);
-  const to = Math.min(text.length, at + len + 150);
-  return `${from > 0 ? '…' : ''}${text.slice(from, to)}${to < text.length ? '…' : ''}`;
-}
-
-async function snippet(fd, h) {
-  const from = Math.max(h.textAt, h.at - 300);
-  const to = Math.min(h.lineEnd, h.at + h.len + 600);
-  const buf = Buffer.alloc(to - from);
-  const { bytesRead } = await fd.read(buf, 0, buf.length, from);
-  const m0 = h.at - from;
-  const m1 = Math.min(bytesRead, m0 + h.len);
-  const pre = buf.toString('utf8', 0, m0).replace(/^�+/, '');
-  const post = buf.toString('utf8', m1, bytesRead).replace(/�+$/, '');
-  const a = pre.length > 70 ? pre.slice(-70) : pre;
-  const b = post.length > 150 ? post.slice(0, 150) : post;
-  return `${a.length < pre.length || from > h.textAt ? '…' : ''}${a}${buf.toString('utf8', m0, m1)}${b}${b.length < post.length || to < h.lineEnd ? '…' : ''}`;
-}
-
-function runAt(runs, off) {
-  let lo = 0;
-  let hi = runs.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (runs[mid][0] <= off) lo = mid;
-    else hi = mid - 1;
-  }
-  return lo;
-}
-
-/* Buffer.indexOf searches words under 7 bytes by scanning for their first byte, which for "error" is the most
-   common letter there is. Look for the rarest byte's tail instead and check the head. */
-const COMMON = ' etaoinsrhldcumfpgwybvkxjqz';
-function finder(needle) {
-  if (needle.length >= 7) return (buf, from) => buf.indexOf(needle, from);
-  let j = 0;
-  for (let x = 1; x < needle.length; x++) {
-    const r = COMMON.indexOf(String.fromCharCode(needle[x]));
-    const best = COMMON.indexOf(String.fromCharCode(needle[j]));
-    if (r < 0 ? best >= 0 : best >= 0 && r > best) j = x;
-  }
-  if (!j) return (buf, from) => buf.indexOf(needle, from);
-  const tail = needle.subarray(j);
-  return (buf, from) => {
-    let p = buf.indexOf(tail, from + j);
-    while (p >= 0) {
-      if (buf.compare(needle, 0, j, p - j, p) === 0) return p - j;
-      p = buf.indexOf(tail, p + 1);
-    }
-    return -1;
-  };
-}
-
-/* Runs every job ({ needle, ranges, onHit }) over its stretches of pack.lc, at most PER_RUN hits in each
-   transcript's stretch. The union of all stretches is read once, 16 MB at a time, and searched in place. */
-async function scanMany(fd, jobs) {
-  const runs = meta.runs;
-  const end = meta.packBytes;
-  jobs = jobs.filter((j) => j.ranges.length);
-  if (!runs.length || !jobs.length) return;
-  const union = [];
-  for (const [s, e] of jobs.flatMap((j) => j.ranges).sort((a, b) => a[0] - b[0])) {
-    const last = union[union.length - 1];
-    if (last && s <= last[1]) last[1] = Math.max(last[1], e);
-    else union.push([s, e]);
-  }
-  for (const j of jobs) {
-    j.find = finder(j.needle);
-    j.skipUntil = 0;
-    j.ri = 0;
-  }
-  const buf = Buffer.allocUnsafe(CHUNK);
-  let cpu = 0;
-  const searchIn = (j, base, from, to) => {
-    const view = buf.subarray(from, to);
-    const at0 = base + from;
-    let r = runAt(runs, at0);
-    let run = -1;
-    let counted = 0;
-    let i = j.find(view, Math.max(0, j.skipUntil - at0));
-    while (i >= 0) {
-      const abs = at0 + i;
-      while (r + 1 < runs.length && runs[r + 1][0] <= abs) r++;
-      const runEnd = r + 1 < runs.length ? runs[r + 1][0] : end;
-      if (r !== run) {
-        run = r;
-        counted = 0;
-      }
-      const ls = view.lastIndexOf(10, i) + 1;
-      let next;
-      if (!byNo.has(runs[r][1])) {
-        next = runEnd - at0;
-      } else if (i < ls + 2) {
-        next = ls + 2;
-      } else {
-        const le = view.indexOf(10, i);
-        j.onHit(runs[r][1], String.fromCharCode(view[ls]), abs, at0 + ls + 2, at0 + le, j.needle.length);
-        counted += 1;
-        next = counted >= PER_RUN ? runEnd - at0 : le + 1;
-      }
-      if (next >= view.length) {
-        j.skipUntil = at0 + next;
-        return;
-      }
-      i = j.find(view, next);
-    }
-  };
-  let ui = 0;
-  while (ui < union.length) {
-    const w0 = union[ui][0];
-    let uj = ui;
-    while (uj < union.length && union[uj][1] <= w0 + CHUNK) uj++;
-    const w1 = uj > ui ? union[uj - 1][1] : w0 + CHUNK;
-    const { bytesRead } = await fd.read(buf, 0, w1 - w0, w0);
-    if (!bytesRead) break;
-    stats.read += bytesRead;
-    const c0 = process.hrtime.bigint();
-    let wEnd = w1;
-    if (uj === ui) {
-      let last = buf.lastIndexOf(10, bytesRead - 1);
-      if (last < 0) last = bytesRead - 1;
-      wEnd = w0 + last + 1;
-      union[ui][0] = wEnd;
-    } else {
-      ui = uj;
-    }
-    for (const j of jobs) {
-      while (j.ri < j.ranges.length && j.ranges[j.ri][1] <= w0) j.ri++;
-      for (let x = j.ri; x < j.ranges.length && j.ranges[x][0] < wEnd; x++) {
-        const s = Math.max(j.ranges[x][0], w0);
-        const e = Math.min(j.ranges[x][1], wEnd);
-        if (s < e) searchIn(j, w0, s - w0, e - w0);
-      }
-    }
-    cpu += Number(process.hrtime.bigint() - c0) / 1e6;
-    await tick();
-  }
-  stats.cpu += cpu;
-}
-
-const stats = { read: 0, cpu: 0 };
-
-/* The pack's stretches that belong to these sessions, merged where they touch. */
-function rangesFor(ids) {
-  const runs = meta.runs;
-  const out = [];
-  for (let i = 0; i < runs.length; i++) {
-    const f = byNo.get(runs[i][1]);
-    if (!f || !ids.has(f.id)) continue;
-    const s = runs[i][0];
-    const e = i + 1 < runs.length ? runs[i + 1][0] : meta.packBytes;
-    if (out.length && out[out.length - 1][1] === s) out[out.length - 1][1] = e;
-    else out.push([s, e]);
-  }
-  return out;
-}
-
-/* The blocks that hold every three-byte sequence of the needle (all blocks for a needle under three bytes). */
-function blocksWith(needle) {
-  const n = meta.blocks.length;
-  const hs = [];
-  for (let i = 0; i + 2 < needle.length; i++) {
-    const h = hash3(needle[i], needle[i + 1], needle[i + 2]);
-    if (!hs.includes(h)) hs.push(h);
-  }
-  const out = [];
-  for (let b = 0; b < n; b++) {
-    const base = b * TRI;
-    let all = true;
-    for (const h of hs) {
-      if (!(tri[base + (h >>> 3)] & (1 << (h & 7)))) {
-        all = false;
-        break;
-      }
-    }
-    if (all) out.push(b);
-  }
-  return out;
-}
-
-/* The parts of the ranges that lie in the given blocks. */
-function within(ranges, blocks) {
-  const starts = meta.blocks;
-  const out = [];
-  let ri = 0;
-  for (const b of blocks) {
-    const bs = starts[b];
-    const be = b + 1 < starts.length ? starts[b + 1] : meta.packBytes;
-    while (ri < ranges.length && ranges[ri][1] <= bs) ri++;
-    for (let rj = ri; rj < ranges.length && ranges[rj][0] < be; rj++) {
-      const s = Math.max(bs, ranges[rj][0]);
-      const e = Math.min(be, ranges[rj][1]);
-      if (s >= e) continue;
-      if (out.length && out[out.length - 1][1] === s) out[out.length - 1][1] = e;
-      else out.push([s, e]);
-    }
-  }
-  return out;
-}
-
-async function search(query, limit) {
-  if (compacting) await compacting;
-  searches += 1;
-  try {
-    const q = lower(String(query || '').replace(/\s+/g, ' ').trim());
-    const terms = [...new Set(q.split(' ').filter(Boolean))];
-    if (!terms.length) return { total: 0, results: [] };
-    const P = terms.length;
-    const needles = terms.map((t) => Buffer.from(t));
-    const sessions = new Map();
-    const get = (id) => {
-      let s = sessions.get(id);
-      if (!s) sessions.set(id, (s = { id, counts: new Array(P).fill(0), best: new Array(P).fill(''), first: new Array(P).fill(null), phrase: null, mtimeMs: 0, cwd: '' }));
-      return s;
-    };
-    const lfd = await fs.promises.open(LC, 'r');
-    let candidates;
-    try {
-      const hit = (k) => (no, kind, at, textAt, lineEnd, len) => {
-        const s = get(byNo.get(no).id);
-        if (k === P) {
-          if (!s.phrase) s.phrase = { kind, at, textAt, lineEnd, len };
-          return;
-        }
-        s.counts[k] += 1;
-        if (!s.best[k] || WEIGHT[kind] > WEIGHT[s.best[k]]) s.best[k] = kind;
-        if (!s.first[k] || WEIGHT[kind] > WEIGHT[s.first[k].kind]) s.first[k] = { kind, at, textAt, lineEnd, len };
-      };
-      const withCwd = (k, ids) => {
-        for (const f of byNo.values()) if (lower(f.cwd).includes(terms[k])) ids.add(f.id);
-        return ids;
-      };
-      // The word in the fewest blocks picks the candidate sessions; the other words and the exact phrase are then
-      // looked for together, in one pass over just those sessions' stretches.
-      const blocks = needles.map(blocksWith);
-      const order = needles.map((_, k) => k).sort((a, b) => blocks[a].length - blocks[b].length || needles[b].length - needles[a].length);
-      const first = order[0];
-      const all = [[0, meta.packBytes]];
-      if (P > 1 && blocks[first].length * 2 > meta.blocks.length) {
-        // Even the rarest word is in most blocks: narrowing to its sessions would read nearly everything twice.
-        const phrase = Buffer.from(q);
-        await scanMany(lfd, [...order.map((k) => ({ needle: needles[k], ranges: within(all, blocks[k]), onHit: hit(k) })), { needle: phrase, ranges: within(all, blocksWith(phrase)), onHit: hit(P) }]);
-        candidates = withCwd(first, new Set([...sessions.keys()]));
-        for (const k of order.slice(1)) {
-          const has = withCwd(k, new Set());
-          for (const id of candidates) {
-            const x = sessions.get(id);
-            if (!(x && x.counts[k]) && !has.has(id)) candidates.delete(id);
-          }
-        }
-      } else {
-        await scanMany(lfd, [{ needle: needles[first], ranges: within(all, blocks[first]), onHit: hit(first) }]);
-        candidates = withCwd(first, new Set([...sessions.keys()]));
-      }
-      if (P > 1 && candidates.size && blocks[first].length * 2 <= meta.blocks.length) {
-        const mine = rangesFor(candidates);
-        const phrase = Buffer.from(q);
-        const jobs = order.slice(1).map((k) => ({ needle: needles[k], ranges: within(mine, blocks[k]), onHit: hit(k) }));
-        jobs.push({ needle: phrase, ranges: within(mine, blocksWith(phrase)), onHit: hit(P) });
-        await scanMany(lfd, jobs);
-        for (const k of order.slice(1)) {
-          const has = withCwd(k, new Set());
-          for (const id of candidates) {
-            const x = sessions.get(id);
-            if (!(x && x.counts[k]) && !has.has(id)) candidates.delete(id);
-          }
-        }
-      }
-    } finally {
-      await lfd.close();
-    }
-    const live = new Set();
-    for (const f of byNo.values()) {
-      live.add(f.id);
-      if (candidates.has(f.id)) {
-        const x = get(f.id);
-        if (f.mtimeMs > x.mtimeMs) x.mtimeMs = f.mtimeMs;
-        if (!x.cwd) x.cwd = f.cwd;
-      }
-    }
-    for (const [id, h] of hist.map) {
-      if (live.has(id)) continue;
-      if (!h.lc) h.lc = lower(h.parts.join('\n'));
-      const cwd = lower(h.cwd);
-      if (!terms.every((t) => h.lc.includes(t) || cwd.includes(t))) continue;
-      const s = get(id);
-      candidates.add(id);
-      s.cwd = s.cwd || h.cwd;
-      s.mtimeMs = h.last;
-      s.hist = h;
-      terms.forEach((t, k) => {
-        const c = h.lc.split(t).length - 1;
-        if (c) {
-          s.counts[k] += c;
-          if (!s.best[k] || WEIGHT.h > WEIGHT[s.best[k]]) s.best[k] = 'h';
-        }
+/* Rewrites both packs with each live transcript's stretches together and the dropped ones gone, and the unit table to
+   match (unit numbers stay, so the word index and the vectors are untouched). Never while a search reads them. */
+function compact() {
+  return lockedAlone(async () => {
+    while (searches > 0) await new Promise((r) => setTimeout(r, 50));
+    compacting = (async () => {
+      units.save();
+      const ends = meta.runs.map((r, i) => (i + 1 < meta.runs.length ? meta.runs[i + 1][0] : meta.packBytes));
+      const rowEnds = meta.runs.map((r, i) => (i + 1 < meta.runs.length ? meta.runs[i + 1][2] : units.n));
+      const byFile = new Map();
+      meta.runs.forEach((r, i) => {
+        if (!byNo.has(r[1])) return;
+        if (!byFile.has(r[1])) byFile.set(r[1], []);
+        byFile.get(r[1]).push([r[0], ends[i], r[2], rowEnds[i]]);
       });
-      if (P > 1 && h.lc.includes(q)) s.histPhrase = true;
-    }
-    const matched = [];
-    for (const id of candidates) {
-      const s = get(id);
-      const cwd = lower(s.cwd || '');
-      let ok = true;
-      let score = s.phrase || s.histPhrase ? 1000 : 0;
-      for (let k = 0; k < P; k++) {
-        if (s.counts[k]) score += WEIGHT[s.best[k]] * (1 + Math.log2(1 + s.counts[k]));
-        else if (cwd.includes(terms[k])) score += WEIGHT.f;
-        else ok = false;
-      }
-      if (ok) {
-        s.score = score;
-        matched.push(s);
-      }
-    }
-    matched.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
-    const top = matched.slice(0, limit);
-    const fd = await fs.promises.open(PACK, 'r');
-    try {
-      for (const s of top) {
-        const hits = [];
-        for (const h of [s.phrase, ...s.first].filter(Boolean)) {
-          if (hits.length >= 3) break;
-          if (hits.some((x) => x.at <= h.at && h.at < x.at + 400)) continue;
-          hits.push({ at: h.at, kind: KIND[h.kind], text: await snippet(fd, h) });
+      const runs = [];
+      const out = new UnitsWriter(UNITS + TMP);
+      let at = 0;
+      const copies = [[PACK, PACK + TMP], [LC, LC + TMP]].map(([from, to]) => ({ from: fs.openSync(from, 'r'), to: fs.openSync(to, 'w'), name: to }));
+      try {
+        const buf = Buffer.allocUnsafe(CHUNK);
+        for (const [no, parts] of byFile) {
+          const start = at;
+          const firstRow = out.u.n;
+          for (const [s, e, r0, r1] of parts) {
+            const recs = units.records(r0, r1);
+            if (byNo.get(no).digest && recs.some((rec) => deadNos.has(rec.no))) {
+              // a digest replaced: its conversation's digests are copied one line each (a digest is one piece)
+              for (const rec of recs) {
+                if (deadNos.has(rec.no)) continue;
+                const ls = rec.start - 2;
+                const n = rec.len + 3;
+                out.add({ ...rec, start: at + 2, uuid: uuidBytes(rec.uuid) });
+                for (const c of copies) {
+                  fs.readSync(c.from, buf, 0, n, ls);
+                  fs.writeSync(c.to, buf, 0, n);
+                }
+                at += n;
+              }
+              continue;
+            }
+            // a sentence no longer its message's final one owns no bytes: only its row goes
+            for (const rec of recs) if (!deadNos.has(rec.no)) out.add({ ...rec, start: rec.start - s + at, uuid: uuidBytes(rec.uuid) });
+            for (let p = s; p < e; p += CHUNK) {
+              const n = Math.min(CHUNK, e - p);
+              for (const c of copies) {
+                fs.readSync(c.from, buf, 0, n, p);
+                fs.writeSync(c.to, buf, 0, n);
+              }
+              at += n;
+            }
+          }
+          runs.push([start, no, firstRow]);
+          await tick();
         }
-        if (s.hist && hits.length < 3) {
-          const text = s.hist.parts.join(' · ');
-          const lc = lower(text);
-          const t = P > 1 && lc.includes(q) ? q : terms.find((x) => lc.includes(x));
-          if (t) hits.push({ kind: 'you', text: around(text, lc.indexOf(t), t.length) });
+      } finally {
+        for (const c of copies) {
+          fs.closeSync(c.from);
+          fs.closeSync(c.to);
         }
-        if (!hits.length && s.cwd) hits.push({ kind: 'folder', text: s.cwd });
-        s.hits = hits.map(({ kind, text }) => ({ kind, text }));
       }
-    } finally {
-      await fd.close();
-    }
-    return {
-      total: matched.length,
-      results: top.map((s) => ({ id: s.id, cwd: s.cwd || '', score: Math.round(s.score * 10) / 10, hits: s.hits })),
-    };
-  } finally {
-    searches -= 1;
-  }
+      const moved = out.done();
+      fs.closeSync(packFd);
+      fs.closeSync(lcFd);
+      fs.closeSync(readFd);
+      units.close();
+      fs.renameSync(PACK + TMP, PACK);
+      fs.renameSync(LC + TMP, LC);
+      fs.renameSync(UNITS + TMP, UNITS);
+      packFd = fs.openSync(PACK, 'a');
+      lcFd = fs.openSync(LC, 'a');
+      readFd = fs.openSync(PACK, 'r');
+      meta.packBytes = at;
+      meta.deadBytes = 0;
+      meta.runs = runs;
+      deadNos.clear();
+      moved.file = UNITS;
+      units = moved;
+      meta.words = 0;
+      meta.pieces = 0;
+      meta.sentences = 0;
+      for (let i = 0; i < units.n; i++) {
+        if (isSentence(units.kind[i])) {
+          meta.sentences += 1;
+        } else {
+          meta.words += units.words[i];
+          meta.pieces += 1;
+        }
+      }
+      digestRowsOf.clear();
+      rebuildBlocks();
+      save(true);
+    })().finally(() => {
+      compacting = null;
+    });
+    return compacting;
+  });
 }
 
-/* For a question in plain words: the sessions that share the most telling words with it, any of them, not all.
-   Words in most of the pack say nothing about a session and are left out; the rarest count most. */
-const STOP = new Set('the and for that this with from have was were what when where which who why how you your are not but all any can did does had has her his its our out she they them then than there these those into onto about after before again also just like some such very will would could should been being over under only more most other same where while whom whose here there one two get got make made want need thing things stuff way said say see saw use used using'.split(' '));
-async function searchAny(query, limit) {
-  if (compacting) await compacting;
-  searches += 1;
-  try {
-    const words = [...new Set(lower(String(query || '')).split(/[^a-z0-9_.-]+/).filter((t) => t.length >= 3 && !STOP.has(t)))];
-    const n = meta.blocks.length;
-    /* Only the telling words are looked for in the pack (a word in most of it would read all of it); every word is
-       looked for in what was typed (history.jsonl, small), where a common word still says something. */
-    const scored = words.map((t) => ({ t, needle: Buffer.from(t), blocks: blocksWith(Buffer.from(t)) }))
-      .filter((x) => x.blocks.length && x.blocks.length * 2 <= Math.max(n, 2))
-      .sort((a, b) => a.blocks.length - b.blocks.length).slice(0, 8);
-    const sessions = new Map();
-    const get = (id) => {
-      let s = sessions.get(id);
-      if (!s) sessions.set(id, (s = { id, terms: new Map(), mtimeMs: 0, cwd: '' }));
-      return s;
-    };
-    const idf = scored.map((x) => Math.log2(1 + n / x.blocks.length));
-    const all = [[0, meta.packBytes]];
-    const lfd = await fs.promises.open(LC, 'r');
-    try {
-      await scanMany(lfd, scored.map((x, k) => ({ needle: x.needle, ranges: within(all, x.blocks), onHit: (no, kind) => {
-        const s = get(byNo.get(no).id);
-        const w = WEIGHT[kind] || 1;
-        s.terms.set(k, Math.max(s.terms.get(k) || 0, w));
-      } })));
-    } finally {
-      await lfd.close();
-    }
-    const live = new Set();
-    for (const f of byNo.values()) {
-      live.add(f.id);
-      const s = sessions.get(f.id);
-      if (s) { if (f.mtimeMs > s.mtimeMs) s.mtimeMs = f.mtimeMs; if (!s.cwd) s.cwd = f.cwd; }
-    }
-    const typed = new Map();
-    for (const h of hist.map.values()) if (!h.lc) h.lc = lower(h.parts.join('\n'));
-    /* in what was typed a word also counts by its stem ("training" in a question, "train" typed): its first five letters */
-    const stems = words.map((t) => (t.length > 6 ? t.slice(0, 5) : t));
-    const df = stems.map((t) => { let d = 0; for (const h of hist.map.values()) if (h.lc.includes(t)) d++; return d; });
-    const hn = Math.max(hist.map.size, 1);
-    for (const [id, h] of hist.map) {
-      let sc = 0;
-      stems.forEach((t, k) => { if (df[k] && h.lc.includes(t)) sc += Math.log2(1 + hn / df[k]); });
-      if (!sc) continue;
-      typed.set(id, sc);
-      const s = get(id);
-      s.cwd = s.cwd || h.cwd;
-      if (!live.has(id)) s.mtimeMs = h.last;
-    }
-    const out = [...sessions.values()].map((s) => ({ id: s.id, cwd: s.cwd, mtimeMs: s.mtimeMs, matched: s.terms.size,
-      score: Math.round(([...s.terms].reduce((a, [k, w]) => a + w * idf[k], 0) + WEIGHT.h * (typed.get(s.id) || 0)) * 10) / 10 }));
-    out.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
-    return { total: out.length, terms: scored.map((x) => x.t), results: out.slice(0, limit) };
-  } finally {
-    searches -= 1;
-  }
-}
+// ---------- watching: a new turn is searchable a moment after Claude writes it ----------
 
-const indexStatus = () =>({ sessions: status.sessions, indexed: status.sessions - status.pending, building: !!refreshing && (!status.built || status.pending > 0), updating: !!refreshing || !!trailing, bytes: meta.packBytes, cpuMs: Math.round(threadCpu()) });
+const watching = new Map();   // folder -> fs.FSWatcher
+let lookAgain = false;
+const unwatchable = new Set();
+const due = new Map();        // file -> { id, file, codex }
+let draining = null;
+let hot = null;
 
-async function onSearch({ id, query, limit, any }) {
-  try {
-    if (Date.now() - lastRefresh > REFRESH_AFTER || refreshing) {
-      const done = refresh();
-      if (status.built) await Promise.race([done, new Promise((r) => setTimeout(r, REFRESH_BUDGET))]);
-    } else if (!frozen && !trailing && lastStart <= lastAnswer) {
-      trailing = setTimeout(() => {
-        trailing = null;
-        refresh().catch((e) => console.error(`[flow] session index: ${e.stack || e}`));
-      }, Math.max(0, lastRefresh + REFRESH_AFTER - Date.now()));
-    }
-    const t = Date.now();
-    stats.read = 0;
-    stats.cpu = 0;
-    const r = await (any ? searchAny : search)(query, Math.max(1, Math.min(500, Number(limit) || 50)));
-    r.scanMs = Date.now() - t;
-    r.readMB = Math.round(stats.read / 1e5) / 10;
-    r.cpuMs = Math.round(stats.cpu);
-    r.index = indexStatus();
-    lastAnswer = Date.now();
-    parentPort.postMessage({ id, result: r });
-  } catch (e) {
-    parentPort.postMessage({ id, error: e.stack || String(e) });
-  }
-}
-
-load();
-// frozen: search a prepared index as it is (test/sessions-test.js times searches on a Mac-sized copy).
-const frozen = !!workerData.frozen;
-if (frozen) lastRefresh = Infinity;
-parentPort.on('message', (m) => {
-  if (m && m.type === 'search') onSearch(m);
-  else if (m && m.type === 'status') parentPort.postMessage({ id: m.id, result: { total: 0, results: [], index: indexStatus() } });
-  else if (m && m.type === 'refresh') refresh().then(() => parentPort.postMessage({ id: m.id, result: { index: indexStatus() } }), (e) => parentPort.postMessage({ id: m.id, error: e.stack || String(e) }));
-});
-if (!frozen) {
-  refresh().catch((e) => console.error(`[flow] session index: ${e.stack || e}`));
-  /* Kept current in the background, so ⌘K never waits on a backlog of new lines: a look every KEEP_MS, paced like the
-     first build, and nothing read when nothing changed. */
-  setInterval(() => {
-    if (refreshing || Date.now() - lastRefresh < KEEP_MS) return;
-    refresh(true).catch((e) => console.error(`[flow] session index: ${e.stack || e}`));
-  }, KEEP_MS).unref();
-}
-
-
-
-
+function watch() {
