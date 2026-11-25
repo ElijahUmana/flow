@@ -112,3 +112,117 @@ contextBridge.exposeInMainWorld('flow', {
     running: () => ipcRenderer.invoke('sessions:running'),
     has: (id) => ipcRenderer.invoke('sessions:has', String(id == null ? '' : id)),
   },
+
+  // The workspace agent (src/space): serve(handler(method, args) -> value or promise) answers the MCP server's calls
+  // (main window only); config({ ws, zone }) -> { file, args, token, socket } for its Claude; said({ ws, zone }, text)
+  // records what the owner asked it; type(id, text, enter, { host, attach, claude }) -> { ok, error? }; states([{ id,
+  // host, attach, sessionId }]) -> { id: { state: working|waiting|idle|other|not running, since } }.
+  space: {
+    serve: (handler) => {
+      if (typeof handler !== 'function') throw new TypeError('flow: space.serve needs a function');
+      ipcRenderer.on('space:call', (_event, id, method, args) => {
+        Promise.resolve().then(() => handler(String(method), args)).then(
+          (value) => ipcRenderer.send('space:reply', id, { ok: true, value }),
+          (err) => ipcRenderer.send('space:reply', id, { ok: false, error: String((err && err.message) || err) }));
+      });
+    },
+    config: (scope) => ipcRenderer.invoke('space:config', scope && typeof scope === 'object' ? { ws: String(scope.ws), zone: scope.zone == null ? null : String(scope.zone) } : null),
+    said: (scope, text) => ipcRenderer.send('space:said', scope && typeof scope === 'object' ? { ws: String(scope.ws), zone: scope.zone == null ? null : String(scope.zone) } : null, String(text)),
+    type: (id, text, enter, opts) => ipcRenderer.invoke('space:type', String(id), String(text), !!enter, opts && typeof opts === 'object'
+      ? { host: opts.host ? String(opts.host) : '', attach: opts.attach ? String(opts.attach) : '', claude: !!opts.claude } : {}),
+    states: (list) => ipcRenderer.invoke('space:states', Array.isArray(list) ? list.map((t) => ({ id: String(t && t.id), host: t && t.host ? String(t.host) : '',
+      attach: t && t.attach ? String(t.attach) : '', sessionId: t && t.sessionId ? String(t.sessionId) : '' })) : []),
+  },
+
+  // Ask's index (sessions-index.js): query({ text, k, kinds, mode, range, cwd, sessionId, ws, fresh }) -> results best
+  // first; passages(ids) -> their text, in that order; onIndexed(cb({ kind, count, sessions? })) -> unsubscribe
+  search: {
+    query: (opts) => ipcRenderer.invoke('search:query', opts && typeof opts === 'object' ? opts : { text: String(opts == null ? '' : opts) }),
+    passages: (ids) => ipcRenderer.invoke('search:passages', Array.isArray(ids) ? ids.map(String) : []),
+    embed: (texts) => ipcRenderer.invoke('search:embed', Array.isArray(texts) ? texts.map(String) : []),
+    info: () => ipcRenderer.invoke('search:info'),
+    conversations: (opts) => ipcRenderer.invoke('search:conversations', opts && typeof opts === 'object' ? opts : {}),
+    segments: (id) => ipcRenderer.invoke('search:segments', String(id == null ? '' : id)),
+    df: (words) => ipcRenderer.invoke('search:df', Array.isArray(words) ? words.map(String) : []),
+    suggest: (words) => ipcRenderer.invoke('search:suggest', Array.isArray(words) ? words.map(String) : []),
+    onIndexed: (cb) => listen('search:indexed', cb),
+  },
+
+  // Ask's ordered list (src/rank): run(input, onUpdate) -> { id }; onUpdate gets { results, stage, ms } updates in
+  // order, the last with final: true (or { error, final: true }). stop(id) ends one; warm() when ⌘K opens.
+  rank: {
+    run: async (input, onUpdate) => {
+      if (typeof onUpdate !== 'function') throw new TypeError('flow: rank.run needs an onUpdate function');
+      const early = [];
+      let id = null;
+      const off = listen('rank:update', (rid, u) => {
+        if (id === null) early.push([rid, u]);
+        else if (rid === id) deliver(u);
+      });
+      const deliver = (u) => {
+        if (u && u.final) off();
+        onUpdate(u);
+      };
+      const o = input && typeof input === 'object' ? input : {};
+      let r;
+      try {
+        r = await ipcRenderer.invoke('rank:run', { question: String(o.question == null ? '' : o.question), thread: Array.isArray(o.thread) ? o.thread.map((t) => ({ question: String((t && t.question) || '') })) : [] });
+      } catch (e) {
+        off();
+        throw e;
+      }
+      id = r.id;
+      for (const [rid, u] of early) if (rid === id) deliver(u);
+      return r;
+    },
+    stop: (id) => ipcRenderer.invoke('rank:stop', String(id == null ? '' : id)),
+    warm: () => ipcRenderer.invoke('rank:warm'),
+  },
+
+  // the Ports view: every listening port, leases and waiting sign-ins, from Flow's port manager
+  ports: {
+    list: () => ipcRenderer.invoke('ports:list'),
+  },
+
+  // the workspace agent (src/space/agents.js wraps these): start(id, { cwd, sessionId, space, cols, rows }) starts or
+  // wakes its Claude with no terminal client; type(id, text) types the owner's words into its input box and sends them;
+  // status(ids) -> { [id]: { running, title } }
+  agent: {
+    start: (id, opts) => ipcRenderer.invoke('agent:start', String(id), opts && typeof opts === 'object' ? {
+      cwd: opts.cwd ? String(opts.cwd) : '', sessionId: String(opts.sessionId || ''), cols: Number(opts.cols) || 0, rows: Number(opts.rows) || 0,
+      space: opts.space && typeof opts.space === 'object' ? { sessionId: String(opts.space.sessionId || ''), ws: String(opts.space.ws || ''), name: String(opts.space.name || '') } : null,
+    } : null),
+    type: (id, text) => ipcRenderer.invoke('agent:type', String(id), String(text)),
+    status: (ids) => ipcRenderer.invoke('agent:status', Array.isArray(ids) ? ids.map(String) : []),
+    // turn(session, uuid): the full ids a short flow://turn link names (the first characters of each), or null
+    turn: (session, uuid) => ipcRenderer.invoke('agent:turn', String(session), String(uuid || '')),
+    // stop(id): Esc to its Claude, and its box emptied of words an early Esc put back: { ok, restored?, error? }
+    stop: (id) => ipcRenderer.invoke('agent:stop', String(id)),
+    // thread(session, count): its last turns for the Workspace Bar, { turns: [{ role, at, textAt, text, uuid }] }
+    thread: (session, count) => ipcRenderer.invoke('agent:thread', String(session), Number(count) || 0),
+  },
+
+  // Ask's sources (ASK.md "where"): goTo(where, x) takes the owner there in the main window, which comes forward;
+  // x: what the source said of itself ({ excerpt, text, title }). onGoTo(cb(where, x)) is the main window's end of it.
+  goTo: (where, x) => ipcRenderer.invoke('goto:go', where && typeof where === 'object' ? where : null, x && typeof x === 'object'
+    ? { excerpt: String(x.excerpt || ''), text: String(x.text || ''), title: String(x.title || '') } : {}),
+  onGoTo: (cb) => listen('goto', cb),
+
+  files: {
+    list: (host, dir) => ipcRenderer.invoke('files:list', host ? String(host) : null, String(dir)),
+    exist: (paths) => ipcRenderer.invoke('files:exist', Array.isArray(paths) ? paths.map(String) : []),
+    open: (host, file, how) => ipcRenderer.invoke('files:open', host ? String(host) : null, String(file), how === 'dropped' ? 'dropped' : null),
+    watch: (dirs) => ipcRenderer.send('files:watch', Array.isArray(dirs) ? dirs.map((d) => (d && d.file ? { host: d.host ? String(d.host) : null, file: String(d.file) } : { host: d && d.host ? String(d.host) : null, dir: String(d && d.dir) })) : []),
+    reveal: (file) => ipcRenderer.send('files:reveal', String(file)),
+    onChanged: (cb) => listen('files:changed', cb),
+    copy: (host, p, macDir) => ipcRenderer.invoke('files:copy', String(host), String(p), macDir == null ? null : String(macDir)),
+    put: (macFile, host, dir, opts) => ipcRenderer.invoke('files:put', String(macFile), String(host), String(dir), { make: !!(opts && opts.make) }),
+    retry: () => ipcRenderer.invoke('files:retry'),
+  },
+
+  // Flow Ask's answer box (answer.js): places({ question, thread: [{ question }], results, terms? }) -> Promise of
+  // { places: [{ id, kind, title, where, at, score, why?, lines: [{ id, text, where, at, who, hits }], more }], terms,
+  // ms }, the places of a ranked list best first, each with the exact lines quoted from it and the matched words' ranges
+  answer: {
+    places: (req) => ipcRenderer.invoke('answer:places', answerRequest(req)),
+  },
