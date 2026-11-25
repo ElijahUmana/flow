@@ -1650,3 +1650,828 @@ async function search(query, limit) {
 }
 
 /* For a question in plain words: the sessions that share the most telling words with it, any of them, not all.
+   Words in most of the pack say nothing about a session and are left out; the rarest count most. */
+const STOP = new Set('the and for that this with from have was were what when where which who why how you your are not but all any can did does had has her his its our out she they them then than there these those into onto about after before again also just like some such very will would could should been being over under only more most other same where while whom whose here there one two get got make made want need thing things stuff way said say see saw use used using'.split(' '));
+async function searchAny(query, limit) {
+  if (compacting) await compacting;
+  searches += 1;
+  try {
+    const words = [...new Set(lower(String(query || '')).split(/[^a-z0-9_.-]+/).filter((t) => t.length >= 3 && !STOP.has(t)))];
+    const n = meta.blocks.length;
+    /* Only the telling words are looked for in the pack (a word in most of it would read all of it); every word is
+       looked for in what was typed (history.jsonl, small), where a common word still says something. */
+    const scored = words.map((t) => ({ t, needle: Buffer.from(t), blocks: blocksWith(Buffer.from(t)) }))
+      .filter((x) => x.blocks.length && x.blocks.length * 2 <= Math.max(n, 2))
+      .sort((a, b) => a.blocks.length - b.blocks.length).slice(0, 8);
+    const sessions = new Map();
+    const get = (id) => {
+      let s = sessions.get(id);
+      if (!s) sessions.set(id, (s = { id, terms: new Map(), mtimeMs: 0, cwd: '' }));
+      return s;
+    };
+    const idf = scored.map((x) => Math.log2(1 + n / x.blocks.length));
+    const all = [[0, meta.packBytes]];
+    const lfd = await fs.promises.open(LC, 'r');
+    try {
+      await scanMany(lfd, scored.map((x, k) => ({ needle: x.needle, ranges: within(all, x.blocks), onHit: (no, kind) => {
+        const s = get(byNo.get(no).id);
+        const w = WEIGHT[kind] || 1;
+        s.terms.set(k, Math.max(s.terms.get(k) || 0, w));
+      } })));
+    } finally {
+      await lfd.close();
+    }
+    const live = new Set();
+    for (const f of claudeFiles()) {
+      live.add(f.id);
+      const s = sessions.get(f.id);
+      if (s) { if (f.mtimeMs > s.mtimeMs) s.mtimeMs = f.mtimeMs; if (!s.cwd) s.cwd = f.cwd; }
+    }
+    const typed = new Map();
+    for (const h of hist.map.values()) if (!h.lc) h.lc = lower(h.parts.join('\n'));
+    /* in what was typed a word also counts by its stem ("training" in a question, "train" typed): its first five letters */
+    const stems = words.map((t) => (t.length > 6 ? t.slice(0, 5) : t));
+    const df = stems.map((t) => { let d = 0; for (const h of hist.map.values()) if (h.lc.includes(t)) d++; return d; });
+    const hn = Math.max(hist.map.size, 1);
+    for (const [id, h] of hist.map) {
+      let sc = 0;
+      stems.forEach((t, k) => { if (df[k] && h.lc.includes(t)) sc += Math.log2(1 + hn / df[k]); });
+      if (!sc) continue;
+      typed.set(id, sc);
+      const s = get(id);
+      s.cwd = s.cwd || h.cwd;
+      if (!live.has(id)) s.mtimeMs = h.last;
+    }
+    const out = [...sessions.values()].map((s) => ({ id: s.id, cwd: s.cwd, mtimeMs: s.mtimeMs, matched: s.terms.size,
+      score: Math.round(([...s.terms].reduce((a, [k, w]) => a + w * idf[k], 0) + WEIGHT.h * (typed.get(s.id) || 0)) * 10) / 10 }));
+    out.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
+    return { total: out.length, terms: scored.map((x) => x.t), results: out.slice(0, limit) };
+  } finally {
+    searches -= 1;
+  }
+}
+
+// ---------- Ask: units ranked by words and vectors ----------
+
+// Words that say little about what is sought, in a question in plain words.
+const ASK_STOP = new Set([...STOP, ...WORD_STOP, ...'a an i me my we us it is to of in on at or if so do be as by up no yes ok am im ive id its was did done doing does thing something anything everything somewhere one ones remember recall find show tell give look looking please thanks thank wrote write talked talk said mentioned session sessions conversation conversations chat time last ago kind sort maybe probably think thought know knew'.split(' ')]);
+const K1 = 1.2;
+const BM_B = 0.75;
+const ROLE_WEIGHT = { t: 1.3, u: 1.15, s: 1.1, a: 1, d: 1.2 };
+const COMMON_SHARE = 0.3;
+const RERANK = 300;
+const TOKEN = /[\p{L}\p{N}_]+/gu;
+
+/* The words of a question as the word index has them (stems), without the little words; a word the index has (almost)
+   never seen also brings the words one edit away that it has, at a lower weight (a misspelling). */
+function queryTerms(text, fuzzy) {
+  const out = [];
+  let base = 0;
+  for (const m of String(text || '').matchAll(TOKEN)) {
+    const word = m[0].toLowerCase();
+    if (word.length > 40 || ASK_STOP.has(word)) continue;
+    const t = stem(word);
+    if (ASK_STOP.has(t) || (t.length < 2 && !/\d/.test(t)) || out.some((x) => x.term === t)) continue;
+    out.push({ term: t, word, weight: 1, base: base++ });
+    if (base >= 12) break;
+  }
+  if (fuzzy !== false) {
+    for (const q of out.slice()) {
+      if (q.word.length < 4 || postings.df(q.term) >= 3) continue;
+      for (const n of postings.near(q.word).slice(0, 3)) out.push({ term: n.word, word: n.word, weight: 0.6, base: q.base, near: q.word });
+    }
+  }
+  return out;
+}
+
+/* Where in text the question's words are thickest: in a text of lines (a note, a file, a page, scrollback) the start
+   of the first word found in the line holding most of them; else the word found that has most of them in the 150
+   characters after it. -1 when none is there. */
+function bestHit(text, words) {
+  if (!words.length) return -1;
+  const lc = text.toLowerCase();
+  const at = [];
+  for (const [k, w] of words.entries()) {
+    for (let i = lc.indexOf(w); i >= 0; i = lc.indexOf(w, i + 1)) if (i === 0 || !/[\p{L}\p{N}_]/u.test(lc[i - 1])) at.push([i, k]);
+  }
+  if (!at.length) return -1;
+  at.sort((a, b) => a[0] - b[0]);
+  const lines = text.includes('\n');
+  let best = -1;
+  let most = 0;
+  for (const [i] of at) {
+    const end = lines ? (lc.indexOf('\n', i) < 0 ? lc.length : lc.indexOf('\n', i)) : i + 150;
+    const start = lines ? lc.lastIndexOf('\n', i) + 1 : i;
+    const has = new Set(at.filter(([j]) => j >= start && j < end).map(([, k]) => k)).size;
+    if (has > most) {
+      most = has;
+      best = lines ? at.find(([j]) => j >= start)[0] : i;
+    }
+  }
+  return best;
+}
+
+const idfOf = (df, n) => Math.log(1 + (n - df + 0.5) / (df + 0.5));
+
+/* The pack's units (turns and digests) that hold the question's words, best first: BM25 over the word index, more for
+   more of the question's words, then the exact phrase and pairs of its words found in the best RERANK. */
+let scratch = null;
+function packWords(qs, phrase, allow, limit) {
+  const n = Math.max(1, meta.pieces || units.n);
+  const avg = Math.max(1, meta.words / n);
+  const bases = new Set(qs.map((q) => q.base)).size;
+  // one score and one mask per row, kept between questions and cleared where a question touched them
+  if (!scratch || scratch.score.length < units.n) scratch = { score: new Float32Array(Math.ceil(units.n * 1.25) + 1024), mask: new Uint16Array(Math.ceil(units.n * 1.25) + 1024) };
+  const { score, mask } = scratch;
+  const touched = [];
+  const idf = new Map();
+  let used = 0;
+  for (const q of qs) {
+    const df = postings.df(q.term);
+    if (!df) continue;
+    const w = idfOf(df, n);
+    idf.set(q.term, w);
+    // a word in a third of everything says nothing; read it only when it is all the question has
+    if (df > n * COMMON_SHARE && n > 2000 && qs.length > 1) continue;
+    used += 1;
+    const qw = q.weight * w;
+    const bit = 1 << q.base;
+    postings.each(q.term, (no, tf) => {
+      const r = units.row(no);
+      if (r < 0 || !byNo.has(units.fileNo[r]) || (deadNos.size && deadNos.has(no)) || (allow && !allow(no, r))) return;
+      if (!mask[r]) touched.push(r);
+      score[r] += (qw * tf * (K1 + 1)) / (tf + K1 * (1 - BM_B + (BM_B * units.words[r]) / avg));
+      mask[r] |= bit;
+    });
+  }
+  stats.terms = used;
+  const kindWeight = new Float32Array(256).fill(1);
+  for (const [c, w] of Object.entries(ROLE_WEIGHT)) kindWeight[c.charCodeAt(0)] = w;
+  const top = topK(touched, RERANK, (r) => {
+    let m = mask[r];
+    let c = 0;
+    while (m) {
+      c += m & 1;
+      m >>= 1;
+    }
+    return score[r] * (0.5 + (0.5 * c) / Math.max(1, bases)) * kindWeight[units.kind[r]];
+  });
+  for (const r of touched) {
+    score[r] = 0;
+    mask[r] = 0;
+  }
+  const pairs = [];
+  const words = qs.filter((q) => q.weight === 1);
+  for (let i = 0; i + 1 < words.length; i++) pairs.push([`${words[i].word} ${words[i + 1].word}`, (idf.get(words[i].term) || 0) + (idf.get(words[i + 1].term) || 0)]);
+  const maxIdf = Math.max(0, ...idf.values());
+  if (phrase || pairs.length) {
+    for (const x of top) {
+      const lc = readPiece(x.r).toLowerCase();
+      if (phrase && lc.includes(phrase)) x.s += 2 * maxIdf;
+      for (const [pair, w] of pairs) if (lc.includes(pair)) x.s += 0.5 * w;
+    }
+    top.sort((x, y) => y.s - x.s);
+  }
+  return { list: top.slice(0, limit).map((x) => ({ no: units.no[x.r], score: x.s })), idf, n };
+}
+
+/* The k rows with the highest value, best first ([{ r, s }]), kept in a heap so a common word's thousands of rows are
+   never sorted. */
+function topK(rows, k, value) {
+  const hr = [];
+  const hs = [];
+  const down = (i) => {
+    for (;;) {
+      const l = 2 * i + 1;
+      const r = l + 1;
+      let m = i;
+      if (l < hs.length && hs[l] < hs[m]) m = l;
+      if (r < hs.length && hs[r] < hs[m]) m = r;
+      if (m === i) return;
+      [hs[i], hs[m]] = [hs[m], hs[i]];
+      [hr[i], hr[m]] = [hr[m], hr[i]];
+      i = m;
+    }
+  };
+  for (const r of rows) {
+    const v = value(r);
+    if (hs.length < k) {
+      hs.push(v);
+      hr.push(r);
+      for (let i = hs.length - 1; i > 0;) {
+        const p = (i - 1) >> 1;
+        if (hs[p] <= hs[i]) break;
+        [hs[i], hs[p]] = [hs[p], hs[i]];
+        [hr[i], hr[p]] = [hr[p], hr[i]];
+        i = p;
+      }
+    } else if (v > hs[0]) {
+      hs[0] = v;
+      hr[0] = r;
+      down(0);
+    }
+  }
+  return hr.map((r, i) => ({ r, s: hs[i] })).sort((a, b) => b.s - a.s);
+}
+
+/* The same for everything else (search/live.js), with the pack's word weights. */
+function liveWords(qs, idf, n, phrase, allow, limit) {
+  if (!qs.length) return [];
+  const terms = qs.map((q) => q.term);
+  const found = live.hits(terms, null);
+  const avg = Math.max(1, meta.words / Math.max(1, meta.pieces || units.n));
+  const bases = new Set(qs.map((q) => q.base)).size;
+  const out = [];
+  for (const h of found.values()) {
+    const u = live.get(h.no);
+    if (!u || (allow && !allow(h.no, -1))) continue;
+    const words = u.text.split(/\s+/).length;
+    let score = 0;
+    let mask = 0;
+    qs.forEach((q, k) => {
+      const tf = h.tf[k];
+      if (!tf) return;
+      const w = q.weight * (idf.get(q.term) || idfOf(0, n));
+      score += (w * tf * (K1 + 1)) / (tf + K1 * (1 - BM_B + (BM_B * words) / avg));
+      mask |= 1 << q.base;
+    });
+    if (!score) continue;
+    let c = 0;
+    for (let m = mask; m; m >>= 1) c += m & 1;
+    const lc = u.text.toLowerCase();
+    let bonus = phrase && lc.includes(phrase) ? 2 * Math.max(0, ...idf.values()) : 0;
+    const ws = qs.filter((q) => q.weight === 1);
+    for (let i = 0; i + 1 < ws.length; i++) if (lc.includes(`${ws[i].word} ${ws[i + 1].word}`)) bonus += 0.5 * ((idf.get(ws[i].term) || 0) + (idf.get(ws[i + 1].term) || 0));
+    out.push({ no: h.no, score: (score * (0.5 + (0.5 * c) / Math.max(1, bases)) + bonus), hit: h.first });
+  }
+  return out.sort((a, b) => b.score - a.score).slice(0, limit);
+}
+
+/* The sentences of the named conversations that hold the question's words (sentences are not in the word index: their
+   message's unit is): the word index finds those messages, and only their sentences are read and scored. */
+function sentenceWords(qs, sids, idf, n, allow, limit) {
+  if (!qs.length || !sids.length) return [];
+  const files = new Set();
+  for (const sid of sids) {
+    const x = fileById(sid);
+    if (x) files.add(x.f.no);
+  }
+  if (!files.size) return [];
+  const msgs = new Map();   // a message's first piece row -> its line offset
+  for (const q of qs) {
+    // a word in a third of everything finds no particular message; the others pick them
+    if (qs.length > 1 && n > 2000 && postings.df(q.term) > n * COMMON_SHARE) continue;
+    postings.each(q.term, (no) => {
+      const r = units.row(no);
+      if (r >= 0 && files.has(units.fileNo[r]) && !msgs.has(r)) msgs.set(r, null);
+    });
+  }
+  // a message's sentences follow its pieces, with the same line offset: its rows (raw) and its bytes are read once
+  const done = new Set();
+  const bases = new Set(qs.map((q) => q.base)).size;
+  const out = [];
+  for (const r of msgs.keys()) {
+    const end = Math.min(units.n, r + 96);
+    const raw = units.raw(r, end);
+    const src = raw.readDoubleLE(8);
+    const key = `${units.fileNo[r]}:${src}`;
+    if (done.has(key)) continue;
+    done.add(key);
+    const rows = [];
+    let lo = Infinity;
+    let hi = 0;
+    for (let q = r + 1; q < end; q++) {
+      const o = (q - r) * REC;
+      if (units.fileNo[q] !== units.fileNo[r] || raw.readDoubleLE(o + 8) !== src) break;
+      if (!isSentence(units.kind[q])) continue;
+      const no = units.no[q];
+      if (deadNos.has(no) || (allow && !allow(no, q))) continue;
+      const st = raw.readDoubleLE(o);
+      const len = raw.readUInt32LE(o + 28);
+      rows.push([q, no, st, len]);
+      lo = Math.min(lo, st);
+      hi = Math.max(hi, st + len);
+    }
+    if (!rows.length) continue;
+    const bytes = Buffer.allocUnsafe(hi - lo);
+    fs.readSync(readFd, bytes, 0, bytes.length, lo);
+    for (const [q, no, st, len] of rows) {
+      const lc = bytes.toString('utf8', st - lo, st - lo + len).toLowerCase();
+      let score = 0;
+      let mask = 0;
+      for (const qq of qs) {
+        let tf = 0;
+        for (let p = lc.indexOf(qq.term); p >= 0; p = lc.indexOf(qq.term, p + 1)) if (p === 0 || !/[\p{L}\p{N}_]/u.test(lc[p - 1])) tf += 1;
+        if (!tf) continue;
+        score += (qq.weight * (idf.get(qq.term) || 1) * tf * (K1 + 1)) / (tf + K1 * (1 - BM_B + (BM_B * units.words[q]) / 20));
+        mask |= 1 << qq.base;
+      }
+      if (!score) continue;
+      let c = 0;
+      for (let m = mask; m; m >>= 1) c += m & 1;
+      out.push({ no, score: score * (0.5 + (0.5 * c) / Math.max(1, bases)) });
+    }
+  }
+  return out.sort((a2, b2) => b2.score - a2.score).slice(0, limit);
+}
+
+/* Reciprocal rank fusion, when the vector store has no fuse of its own. */
+function rrf(lists, limit) {
+  const m = new Map();
+  for (const list of lists) list.forEach((x, i) => m.set(x.no, (m.get(x.no) || 0) + 1 / (60 + i + 1)));
+  return [...m].map(([no, score]) => ({ no, score })).sort((a, b) => b.score - a.score).slice(0, limit);
+}
+
+/* query({ text, k, kinds, vector, mode, range | after, before, cwd, sessionId, ws, fuzzy, fresh }) -> [{ id, kind,
+   title, where, excerpt, score, at, signals, ... }] best first. */
+async function query(o) {
+  if (!ASK) throw new Error("this index keeps only ⌘K's session search (setMode ask: false)");
+  const t0 = performance.now();
+  const text = String((o && o.text) || '').trim();
+  const k = Math.max(1, Math.min(200, Number(o && o.k) || 12));
+  const kinds = Array.isArray(o.kinds) && o.kinds.length ? new Set(o.kinds.map(String)) : null;
+  const range = o.range && typeof o.range === 'object' ? o.range : {};
+  const after = Number(o.after || range.from) || 0;
+  const before = Number(o.before || range.to) || 0;
+  const cwd = o.cwd ? String(o.cwd).toLowerCase() : '';
+  const sid = o.sessionId ? String(o.sessionId).toLowerCase() : '';
+  const sids = Array.isArray(o.sessionIds) && o.sessionIds.length ? new Set(o.sessionIds.map((x) => String(x).toLowerCase())) : null;
+  const wantSentences = !!(kinds && kinds.has('sentence'));
+  const cap = o.perSource === 0 ? Infinity : Number(o.perSource) || 3;
+  const wsId = o.ws ? String(o.ws) : '';
+  const vecOk = vecUp();
+  const mode = o.mode === 'word' || o.mode === 'vector' ? o.mode : vecOk ? 'hybrid' : 'word';
+  if (o.fresh !== false) await freshen(o);
+  const tFresh = performance.now();
+  if (compacting) await compacting;
+  searches += 1;
+  try {
+    const filtered = !!(kinds || after || before || cwd || sid || sids || wsId);
+    // without kinds a question never gets sentences (their messages come as turns)
+    const allow = !filtered ? (no, r) => {
+      const row = r != null && r >= 0 ? r : units.row(no);
+      return row < 0 || !isSentence(units.kind[row]);
+    } : (no, r) => {
+      const row = r != null && r >= 0 ? r : units.row(no);
+      if (row >= 0) {
+        const f = byNo.get(units.fileNo[row]);
+        if (!f) return false;
+        const k = units.kind[row];
+        if (kinds ? !kinds.has(k === 0x64 ? 'digest' : isSentence(k) ? 'sentence' : 'turn') : isSentence(k)) return false;
+        if (sids && !sids.has(f.id)) return false;
+        const at = units.atSec[row] * 1000;
+        if ((after && at < after) || (before && at > before)) return false;
+        if (wsId) return false;
+        if (sid && f.id !== sid) return false;
+        if (cwd) {
+          const real = f.digest ? fileById(f.id) : { f };
+          if (!real || !String(real.f.cwd || '').toLowerCase().includes(cwd)) return false;
+        }
+        return true;
+      }
+      const u = live.get(no);
+      if (!u || (kinds && !kinds.has(u.kind))) return false;
+      if ((after && u.at && u.at < after) || (before && u.at && u.at > before)) return false;
+      if (sid && (u.where.sessionId || u.sessionId || '') !== sid) return false;
+      if (sids && !sids.has(u.where.sessionId || u.sessionId || '')) return false;
+      if (wsId && u.where.ws !== wsId) return false;
+      if (cwd && !u.text.toLowerCase().includes(cwd)) return false;
+      return true;
+    };
+    const N = Math.max(100, k * 4);
+    const qs = mode === 'vector' ? [] : queryTerms(text, o.fuzzy);
+    const phrase = qs.filter((q) => q.weight === 1).length > 1 ? text.toLowerCase().replace(/\s+/g, ' ').replace(/[?!.]+$/, '').trim() : '';
+    stats.terms = 0;
+    const tw = performance.now();
+    const vecP = mode === 'word' || !vecOk ? Promise.resolve([]) : Promise.resolve().then(() => vec.search({ text, vector: o.vector }, N, (no) => allow(no))).catch((e) => {
+      console.error(`[flow] search vectors: search failed: ${e.stack || e}`);
+      return [];
+    });
+    let words = [];
+    if (mode !== 'vector') {
+      // only what kinds asks for is scored: sentences alone need neither the turns nor Flow's own units
+      const needPack = !kinds || kinds.has('turn') || kinds.has('digest');
+      const needLive = !kinds || [...kinds].some((x) => x !== 'turn' && x !== 'digest' && x !== 'sentence');
+      const n = Math.max(1, meta.pieces || units.n);
+      const packed = needPack ? packWords(qs, phrase, allow, N) : { list: [], idf: new Map(qs.map((q) => [q.term, idfOf(postings.df(q.term), n)])), n };
+      const named = wantSentences ? [...(sids || []), ...(sid ? [sid] : [])] : [];
+      words = [...packed.list, ...(needLive ? liveWords(qs, packed.idf, packed.n, phrase, allow, N) : []), ...sentenceWords(qs, named, packed.idf, packed.n, allow, N)].sort((a, b) => b.score - a.score).slice(0, N);
+    }
+    const tWords = performance.now();
+    const vlist = (await vecP) || [];
+    const tVec = performance.now();
+    const sig = new Map(words.map((x, i) => [x.no, { word: x.score, wordRank: i + 1, hit: x.hit }]));
+    vlist.forEach((x, i) => sig.set(x.no, { ...(sig.get(x.no) || {}), vector: x.score, vectorRank: i + 1 }));
+    let fused;
+    if (mode === 'vector') fused = vlist;
+    else if (mode === 'word' || !vlist.length) fused = words;
+    else fused = typeof vec.fuse === 'function' ? vec.fuse([words, vlist], N) : rrf([words, vlist], N);
+    const hitWords = qs.map((q) => q.term);
+    const results = [];
+    const perSource = new Map();
+    const segs = new Map();
+    for (const x of fused) {
+      if (results.length >= k) break;
+      if (!alive(x.no)) continue;
+      const r = describe(x.no, hitWords, segs);
+      if (!r) continue;
+      const c = perSource.get(r.source) || 0;
+      if (r.kind !== 'sentence' && c >= cap) continue;
+      perSource.set(r.source, c + 1);
+      delete r.source;
+      const h = sig.get(x.no) || {};
+      r.score = Math.round(x.score * 1000) / 1000;
+      r.signals = { word: h.word || 0, wordRank: h.wordRank || 0, vector: h.vector || 0, vectorRank: h.vectorRank || 0 };
+      results.push(r);
+    }
+    lastQuery = { ms: performance.now() - t0, freshMs: tFresh - t0, wordMs: tWords - tw, vectorMs: tVec - tw, mode, terms: qs.map((q) => (q.near ? `${q.near}~${q.term}` : q.term)), termsRead: stats.terms, vectors: vlist.length };
+    return results;
+  } finally {
+    searches -= 1;
+  }
+}
+let lastQuery = null;
+
+/* The rows of a conversation as [{ src, uuid, turn }] in order, read once per question (memo). */
+function convRows(sid, memo) {
+  if (memo && memo.has(sid)) return memo.get(sid);
+  const x = fileById(sid);
+  const out = [];
+  if (x) {
+    for (const [i, run] of meta.runs.entries()) {
+      if (run[1] !== x.f.no) continue;
+      const r1 = i + 1 < meta.runs.length ? meta.runs[i + 1][2] : units.n;
+      for (const rec of units.records(run[2], r1)) out.push({ src: rec.src, uuid: rec.uuid, turn: rec.turn });
+    }
+  }
+  if (memo) memo.set(sid, out);
+  return out;
+}
+
+/* A unit as a result: what it is, its exact place and a line of it around the first word found. */
+function describe(no, hitWords, memo) {
+  const r = units.row(no);
+  if (r >= 0) {
+    const f = byNo.get(units.fileNo[r]);
+    if (!f) return null;
+    const rec = units.record(r);
+    const text = readPiece(r, rec);
+    const kind = String.fromCharCode(rec.kind);
+    const at = rec.at || null;
+    const pos = Math.max(0, bestHit(text, hitWords));
+    if (isSentence(rec.kind)) {
+      // its place in its message's text: the message starts at the first piece with its line's offset
+      let m = r - 1;
+      while (m > 0 && units.fileNo[m] === units.fileNo[r] && (isSentence(units.kind[m]) || units.record(m).src !== rec.src || units.record(m).part !== 0)) m--;
+      const mrec = units.record(m);
+      const before = Buffer.alloc(Math.max(0, rec.start - mrec.start));
+      fs.readSync(readFd, before, 0, before.length, mrec.start);
+      const from = before.toString('utf8').length;
+      const role = rec.kind === PROMPT_SENTENCE ? 'user' : 'assistant';
+      return {
+        id: `u${no}`, kind: 'sentence', title: titleOf(f) || (f.codex ? 'Codex conversation' : 'conversation'), at,
+        where: { kind: 'turn', sessionId: f.id, uuid: rec.uuid, offset: rec.src, at, role, turn: rec.turn, cwd: f.cwd || '', provider: f.codex ? 'codex' : 'claude', file: fileOf(f), ...hostOf(f), from, to: from + text.length },
+        who: role === 'user' ? 'you' : f.codex ? 'codex' : 'claude', excerpt: text, source: `s:${f.id}`,
+      };
+    }
+    if (kind === 'd') {
+      const real = fileById(f.id);
+      const conv = convRows(f.id, memo);
+      const first = conv.find((c) => c.src === rec.src);
+      let last = null;
+      for (const c of conv) if (c.src < rec.turn && c.uuid) last = c;
+      return {
+        id: `u${no}`, kind: 'digest', title: real ? titleOf(real.f) : '', at,
+        where: { kind: 'turn', sessionId: f.id, uuid: rec.uuid, offset: rec.src, at, role: 'user', turn: first ? first.turn : 0, cwd: real ? real.f.cwd || '' : '',
+          provider: real && real.f.codex ? 'codex' : 'claude', file: real ? fileOf(real.f) : '', ...(real ? hostOf(real.f) : {}) },
+        segment: { fromUuid: rec.uuid, toUuid: last ? last.uuid : rec.uuid, fromOffset: rec.src, toOffset: rec.turn },
+        who: 'digest', excerpt: excerpt(text, pos, hitWords.length ? hitWords[0].length : 0), source: `s:${f.id}`,
+      };
+    }
+    return {
+      id: `u${no}`, kind: 'turn', title: titleOf(f) || (f.codex ? 'Codex conversation' : 'conversation'), at,
+      where: { kind: 'turn', sessionId: f.id, uuid: rec.uuid, offset: rec.src, at, role: ROLE[kind], turn: rec.turn, cwd: f.cwd || '',
+        provider: f.codex ? 'codex' : 'claude', file: fileOf(f), ...hostOf(f) },
+      who: kind === 'u' ? 'you' : kind === 'a' ? (f.codex ? 'codex' : 'claude') : kind === 't' ? 'title' : 'summary',
+      excerpt: excerpt(text, pos, hitWords.length ? hitWords[0].length : 0), source: `s:${f.id}`,
+    };
+  }
+  const u = live.get(no);
+  if (!u) return null;
+  let pos = Math.max(0, bestHit(u.text, hitWords));
+  if (!u.text.slice(pos).trim()) pos = 0;
+  const where = { ...u.where };
+  if (u.line && (where.kind === 'note' || where.kind === 'file' || where.kind === 'scroll')) where.line = u.line + (u.text.slice(0, pos).match(/\n/g) || []).length;
+  if (where.kind === 'page' && u.pageKey) {
+    const wins = live.pageWins.get(u.pageKey) || [];
+    if (wins.length) Object.assign(where, { winId: wins[0].winId, ws: wins[0].ws });
+    else where.winId = null;
+    if (u.src.startsWith('pagetext:')) where.text = pageFragment(u.text, pos);
+  }
+  return {
+    id: `u${no}`, kind: u.kind, title: u.title || '', at: u.at || null, where, excerpt: excerpt(u.text, pos, hitWords.length ? hitWords[0].length : 0),
+    source: `${u.kind}:${u.src}`,
+  };
+}
+
+/* What find-in-page can look for: the words of one line of the page around pos, at most about 120 characters. */
+function pageFragment(text, pos) {
+  const ls = text.lastIndexOf('\n', Math.max(0, pos - 1)) + 1;
+  let le = text.indexOf('\n', pos);
+  if (le < 0) le = text.length;
+  const line = text.slice(ls, le);
+  const p = pos - ls;
+  if (line.length <= 120) return line.trim();
+  let a = Math.max(0, p - 40);
+  let b = Math.min(line.length, a + 120);
+  if (a > 0) a = line.indexOf(' ', a) + 1 || a;
+  if (b < line.length) b = line.lastIndexOf(' ', b) > a ? line.lastIndexOf(' ', b) : b;
+  return line.slice(a, b).trim();
+}
+
+/* passages(ids) -> [{ id, text, where, title, kind, at, who, before }] in the order asked, null for a unit that is
+   gone. before: for an assistant's text, the prompt it answers (up to 400 characters). */
+function passages(list) {
+  const memo = new Map();
+  return (Array.isArray(list) ? list : []).map((id) => {
+    const m = /^u(\d+)$/.exec(String(id));
+    const no = m ? Number(m[1]) : NaN;
+    if (!Number.isInteger(no) || !alive(no)) return null;
+    const d = describe(no, [], memo);
+    if (!d) return null;
+    delete d.source;
+    const r = units.row(no);
+    if (r < 0) return { ...d, text: live.get(no).text };
+    let prev = '';
+    if (units.kind[r] === 0x61) {
+      for (let q = r - 1, n = 0; q >= 0 && n < 400 && units.fileNo[q] === units.fileNo[r]; q--, n++) {
+        if (units.kind[q] === 0x75 && units.record(q).part === 0) {
+          prev = readPiece(q).slice(0, 400);
+          break;
+        }
+      }
+    }
+    return { ...d, text: readPiece(r), ...(prev ? { before: prev } : {}) };
+  });
+}
+
+/* For s-digest: conversations newest first, and the segments of one (a prompt of yours and all up to the next). */
+function conversations(o) {
+  const limit = Math.max(1, Math.min(10000, Number(o && o.limit) || 200));
+  const since = Number(o && o.since) || 0;
+  const provider = o && o.provider;
+  return Object.entries(meta.files)
+    .filter(([, f]) => !f.digest && byNo.has(f.no) && f.mtimeMs >= since && (!provider || provider === (f.codex ? 'codex' : 'claude')))
+    .sort((a, b) => b[1].mtimeMs - a[1].mtimeMs).slice(0, limit)
+    .map(([file, f]) => ({ sessionId: f.id, provider: f.codex ? 'codex' : 'claude', file: f.path || file, ...hostOf(f), cwd: f.cwd || '', title: titleOf(f), mtimeMs: f.mtimeMs, size: f.size, indexed: f.offset, turns: f.turns || 0, digests: digestRows(f.id).size }));
+}
+
+function segments(sessionId) {
+  const x = fileById(sessionId);
+  if (!x) return [];
+  const out = [];
+  let cur = null;
+  for (const [i, run] of meta.runs.entries()) {
+    if (run[1] !== x.f.no) continue;
+    const r1 = i + 1 < meta.runs.length ? meta.runs[i + 1][2] : units.n;
+    const recs = units.records(run[2], r1);
+    recs.forEach((rec, j) => {
+      const r = run[2] + j;
+      if (isSentence(units.kind[r])) return;
+      if (units.kind[r] === 0x75 && rec.part === 0 && (!cur || rec.turn !== cur.turn)) {
+        if (cur) out.push(cur);
+        cur = { turn: rec.turn, fromUuid: rec.uuid, toUuid: rec.uuid, fromOffset: rec.src, toOffset: 0, at: rec.at || 0, toAt: rec.at || 0, words: 0 };
+      }
+      if (!cur) return;
+      cur.words += rec.words;
+      if (rec.uuid) cur.toUuid = rec.uuid;
+      if (rec.at) cur.toAt = rec.at;
+    });
+  }
+  if (cur) out.push(cur);
+  const dig = digestRows(x.f.id);
+  out.forEach((s, i) => {
+    s.toOffset = i + 1 < out.length ? out[i + 1].fromOffset : x.f.offset;
+    s.digested = dig.has(s.fromOffset);
+  });
+  return out;
+}
+
+/* For s-rank: how many units hold each word (its stem), out of how many. */
+function df(list) {
+  const words = Array.isArray(list) ? list.map(String) : [];
+  return { units: units.n + live.units.size, counts: words.map((w) => ({ word: w, units: postings.df(stem(w.toLowerCase())) })) };
+}
+
+/* Words of the index one edit away from each word: [{ word, near: [{ word, count }] }]. */
+function suggest(list) {
+  return (Array.isArray(list) ? list.map(String) : []).map((w) => ({ word: w, near: postings.near(w).slice(0, 5) }));
+}
+
+// ---------- what Flow shows now ----------
+
+let stateRev = null;
+let scrollAt = 0;
+let filesAt = 0;
+
+/* Before a question is answered: new transcript lines that are due, the state main has now (o.state, sent only when
+   it changed), and terminals with new output. At most FRESH_MS; what takes longer comes in for the next question. */
+const FRESH_MS = 40;
+async function freshen(o) {
+  const work = [settled()];
+  if (!LIVE) {
+    await Promise.race([Promise.all(work), new Promise((r) => setTimeout(r, FRESH_MS))]);
+    return;
+  }
+  // what another machine sends with a question: its terminals' captures, its pages' and files' text (ASK.md Addendum D)
+  for (const sc of Array.isArray(o.scroll) ? o.scroll : []) live.scrollText(sc);
+  for (const p of Array.isArray(o.pages) ? o.pages : []) live.pageText(p);
+  for (const f of Array.isArray(o.files) ? o.files : []) live.fileText(f);
+  if (o.state && o.state.doc && o.state.rev !== stateRev) {
+    stateRev = o.state.rev;
+    live.fromState(o.state.doc);
+    work.push(readFilesSoon());
+  } else if (stateFile && live.readState(stateFile)) {
+    work.push(readFilesSoon());
+  }
+  if (!workerData.frozen) work.push(scrollNow(true));
+  await Promise.race([Promise.all(work), new Promise((r) => setTimeout(r, FRESH_MS))]);
+}
+
+let scrolling = null;
+function scrollNow(eager) {
+  if (!scrolling) {
+    scrolling = live.readScroll(tmux, eager).catch((e) => console.error(`[flow] search index: scrollback: ${e.message}`)).finally(() => {
+      scrolling = null;
+      scrollAt = Date.now();
+    });
+  }
+  return scrolling;
+}
+
+/* Files the state or an opened file just named are read now, not at the next look. */
+let filesReading = null;
+function readFilesSoon() {
+  if (![...live.files.values()].some((f) => f.size === -1)) return filesReading || Promise.resolve(0);
+  if (!filesReading) {
+    filesReading = live.readFiles().catch((e) => console.error(`[flow] search index: files: ${e.stack || e}`)).finally(() => {
+      filesReading = null;
+    });
+  }
+  return filesReading;
+}
+
+function keepLive() {
+  const t = setInterval(() => {
+    const now = Date.now();
+    try {
+      if (stateFile && live.readState(stateFile)) readFilesSoon();
+    } catch (e) {
+      console.error(`[flow] search index: state: ${e.stack || e}`);
+    }
+    if (now - scrollAt >= 5000) scrollNow();
+    if (now - filesAt >= 30000) {
+      filesAt = now;
+      live.readFiles().catch((e) => console.error(`[flow] search index: files: ${e.stack || e}`));
+    }
+    live.save(false);
+  }, 1000);
+  t.unref();
+}
+
+const indexStatus = () =>({ sessions: status.sessions, indexed: status.sessions - status.pending, building: !!refreshing && (!status.built || status.pending > 0), updating: !!refreshing || !!trailing, bytes: meta.packBytes, cpuMs: Math.round(threadCpu()) });
+
+function fullStatus() {
+  let vs = null;
+  try {
+    vs = vec ? vec.status() : null;
+  } catch (e) {
+    vs = { error: e.message };
+  }
+  const kinds = {};
+  for (const u of live.units.values()) kinds[u.kind] = (kinds[u.kind] || 0) + 1;
+  let liveText = 0;
+  for (const u of live.units.values()) liveText += u.text.length;
+  const h = require('v8').getHeapStatistics();
+  const memory = {
+    heapMB: Math.round(h.used_heap_size / 1e5) / 10, unitsMB: Math.round((units.cap * 15 + units.rowOf.byteLength) / 1e5) / 10,
+    scratchMB: scratch ? Math.round((scratch.score.byteLength + scratch.mask.byteLength) / 1e5) / 10 : 0,
+    triMB: page ? PAGE / 1e6 : 0, liveTextMB: Math.round(liveText / 1e5) / 10, words: postings.status(),
+  };
+  return { ...indexStatus(), units: units.n, sentences: meta.sentences || 0, live: live.units.size, kinds, generation: meta.gen, nextUnit: meta.nextUnit, watching: [...watching.keys()],
+    memory, vectors: vs || { off: vecNote || 'no vector store' }, lastQuery };
+}
+
+/* Every place transcripts live is watched: new lines come in as they are written, and a search need not look. */
+/* Changes written just before a search are read first. A file event can reach this thread a moment after the search
+   that follows the write (0.5 ms measured), and nothing says whether one is on its way: with none here, a search
+   waits up to SETTLE_MS for one, then for its read. */
+const SETTLE_MS = 5;
+async function settled() {
+  await new Promise((r) => setImmediate(r));
+  if (!draining) await new Promise((r) => setTimeout(r, SETTLE_MS));
+  if (draining) await draining;
+}
+
+const watchedAll = () => watching.size > 0 && watching.has(path.join(root, 'projects')) && !unwatchable.size;
+
+async function onSearch({ id, query: q, limit, any }) {
+  try {
+    if (status.built && watchedAll() && !refreshing) {
+      // the watchers keep the index current (the background look every KEEP_MS catches the rest): a change written
+      // a moment ago is read first
+      await settled();
+    } else if (Date.now() - lastRefresh > REFRESH_AFTER || refreshing) {
+      const done = refresh();
+      if (status.built) await Promise.race([done, new Promise((r) => setTimeout(r, REFRESH_BUDGET))]);
+    } else if (!frozen && !trailing && lastStart <= lastAnswer) {
+      trailing = setTimeout(() => {
+        trailing = null;
+        refresh().catch((e) => console.error(`[flow] session index: ${e.stack || e}`));
+      }, Math.max(0, lastRefresh + REFRESH_AFTER - Date.now()));
+    }
+    const t = Date.now();
+    stats.read = 0;
+    stats.cpu = 0;
+    const r = await (any ? searchAny : search)(q, Math.max(1, Math.min(500, Number(limit) || 50)));
+    r.scanMs = Date.now() - t;
+    r.readMB = Math.round(stats.read / 1e5) / 10;
+    r.cpuMs = Math.round(stats.cpu);
+    r.index = indexStatus();
+    lastAnswer = Date.now();
+    parentPort.postMessage({ id, result: r });
+  } catch (e) {
+    parentPort.postMessage({ id, error: e.stack || String(e) });
+  }
+}
+
+const answer = (id, fn) => Promise.resolve().then(fn).then((result) => parentPort.postMessage({ id, result }), (e) => parentPort.postMessage({ id, error: e.stack || String(e) }));
+
+load();
+// frozen: search a prepared index as it is (test/sessions-test.js times searches on a Mac-sized copy).
+const frozen = !!workerData.frozen;
+if (frozen) lastRefresh = Infinity;
+openVectors();
+parentPort.on('message', (m) => {
+  if (!m) return;
+  if (m.type === 'search') onSearch(m);
+  else if (m.type === 'status') parentPort.postMessage({ id: m.id, result: { total: 0, results: [], index: indexStatus() } });
+  else if (m.type === 'refresh') answer(m.id, () => refresh().then(() => ({ index: indexStatus() })));
+  else if (m.type === 'query') answer(m.id, () => query(m.query || {}));
+  else if (m.type === 'passages') answer(m.id, () => passages(m.ids));
+  else if (m.type === 'embed') answer(m.id, () => {
+    if (!vec) throw new Error(`no embeddings: ${vecNote || 'no vector store'}`);
+    return vec.embed(Array.isArray(m.texts) ? m.texts.map(String) : []);
+  });
+  else if (m.type === 'info') answer(m.id, () => fullStatus());
+  else if (m.type === 'digest') answer(m.id, () => indexDigest(m.digest));
+  else if (m.type === 'conversations') answer(m.id, () => conversations(m.opts || {}));
+  else if (m.type === 'segments') answer(m.id, () => segments(m.sessionId));
+  else if (m.type === 'df') answer(m.id, () => df(m.words));
+  else if (m.type === 'suggest') answer(m.id, () => suggest(m.words));
+  else if (m.type === 'page') answer(m.id, () => live.pageText(m.page || {}));
+  else if (m.type === 'opened') answer(m.id, () => {
+    live.fileOpened(m.path);
+    return readFilesSoon();
+  });
+  else if (m.type === 'state') answer(m.id, () => {
+    stateRev = m.rev;
+    const n = live.fromState(m.doc || {});
+    readFilesSoon();
+    return n;
+  });
+  else if (m.type === 'compact') answer(m.id, () => compact().then(() => fullStatus()));
+  else if (m.type === 'ingest') answer(m.id, () => ingest(m.ingest));
+  else if (m.type === 'scroll') answer(m.id, () => live.scrollText(m.scroll || {}));
+  else if (m.type === 'file') answer(m.id, () => live.fileText(m.file || {}));
+  else if (m.type === 'close') {
+    // what is in memory goes to disk, and the vector store finishes what it runs (a model's run cut short by the end
+    // of this thread aborts the whole process) before main lets the thread go
+    try {
+      save(true);
+    } catch (e) {
+      console.error(`[flow] session index: could not save at quit: ${e.stack || e}`);
+    }
+    const v = vec;
+    vec = null;
+    Promise.resolve().then(() => v && v.close && v.close()).catch((e) => console.error(`[flow] search vectors: close failed: ${e.stack || e}`)).finally(() => {
+      Atomics.store(m.done, 0, 1);
+      Atomics.notify(m.done, 0);
+    });
+  }
+  else if (m.type === 'tmux') {
+    tmux = m.tmux || null;
+    scrollNow();
+  }
+});
+if (!frozen) {
+  refresh().catch((e) => console.error(`[flow] session index: ${e.stack || e}`));
+  if (LIVE) keepLive();
+  /* Kept current in the background, so ⌘K never waits on a backlog of new lines: a look every KEEP_MS, paced like the
+     first build, and nothing read when nothing changed. */
+  setInterval(() => {
+    if (refreshing || Date.now() - lastRefresh < KEEP_MS) return;
+    refresh(true).catch((e) => console.error(`[flow] session index: ${e.stack || e}`));
+  }, KEEP_MS).unref();
+}
+
