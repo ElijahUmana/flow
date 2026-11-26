@@ -2474,4 +2474,3 @@ if (!frozen) {
     refresh(true).catch((e) => console.error(`[flow] session index: ${e.stack || e}`));
   }, KEEP_MS).unref();
 }
-
