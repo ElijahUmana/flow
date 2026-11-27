@@ -225,4 +225,3 @@ async function folderFor(name) {
 
 window.FlowWsMenu = { presets: presets.map((p) => ({ ...p })), open: show, close, folderFor };
 })();
-
