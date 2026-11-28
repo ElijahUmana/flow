@@ -1,0 +1,17 @@
+/* The sidebar's footer (src/trash.js): two rows, trash and archive, each opening upward into its list; the rows in the
+   lists are the sidebar's own .tr rows. */
+.sb-trash{flex:none;max-height:45%;overflow-y:auto;padding:4px 6px 6px;border-top:1px solid var(--line)}
+.sb-trash:not(.tz-on){display:none}
+.tz-head{display:flex;align-items:center;gap:7px;padding:4px 8px;border-radius:6px;cursor:pointer;color:var(--dim);user-select:none;-webkit-user-select:none}
+.tz-head:hover{background:#1f1f23;color:#d2d2d6}
+.tz-head .g{width:15px;flex:none;text-align:center;color:#66666c;font-size:10.5px}
+.tz-head .l{flex:1}
+.tz-head .m{flex:none;font-size:10.5px;color:var(--faint)}
+.tz-head.none{color:var(--faint)}
+.tz-list{padding:2px 0 4px}
+.tz-list .empty{padding-left:31px}
+.tz-row .l{line-height:1.3}
+.tz-sw{width:10px;height:10px;flex:none;margin:0 2px 0 3px;border-radius:3px;background-size:cover;box-shadow:inset 0 0 0 1px rgba(255,255,255,.14)}
+.tz-act{padding:4px 8px 4px 31px;border-radius:6px;font-size:11.5px;color:var(--faint);cursor:pointer}
+.tz-act:hover{background:#1f1f23;color:#e6e6ea}
+.ws.archived{display:none}
