@@ -3632,4 +3632,3 @@ module.exports = {
   info: () => ({ socket: cfg.socket, tmux: cfg.tmux, claude: cfg.env ? resolveClaude() : null, conf: CONF }),
   agentType, startAgent, agentStatus, agentTurn, agentStop,
 };
-
