@@ -2422,3 +2422,1214 @@ async function find(id, op, opts) {
     args = ['if', '-F', '-t', t, '#{pane_in_mode}', `send -X -t ${t} ${o.done ? 'clear-selection' : 'search-backward-incremental ='}`];
   } else {
     // an argument ending in ; ends tmux's command; \; is a literal one
+    const text = String(o.text).replace(/;$/, '\\;');
+    args = ['copy-mode', '-e', '-H', '-t', t];
+    if (step === 0) {
+      // tmux starts again from where the find started only for a changed text: '' takes it back there first
+      args.push(';', ...search('='), ';', ...search('=' + text));
+    } else {
+      // after a step the other way the cursor sits at the far end of the current match, where tmux's first step stops
+      const times = findWent.has(sid) && findWent.get(sid) !== step ? 2 : 1;
+      for (let i = 0; i < times; i++) args.push(';', ...search((step > 0 ? '-' : '+') + text));
+    }
+    findWent.set(sid, step === 0 ? 1 : step);
+    args.push(';', 'display', '-p', '-t', t, '#{search_present}');
+  }
+  const r = await runner(remote)(args);
+  if (r.code !== 0) return { ok: false, found: false, error: 'tmux: ' + r.stderr };
+  return { ok: true, found: !o.done && !!o.text && r.stdout.trim() === '1', error: null };
+}
+
+// A Claude Code agent-team teammate runs as its pane's own process: the lead respawns the pane with
+// `<claude> --agent-id <name>@<team> --agent-name <name> --team-name <team> --agent-color <color> ...`. Teammates write
+// no ~/.claude/sessions/<pid>.json, so the session id comes from the teammate's transcript, whose user lines carry
+// "agentName" and "teamName" (claude 2.1.296). Returns null for a pane that is not a teammate.
+const MATE_FLAGS = { '--agent-id': 'agentId', '--agent-name': 'name', '--team-name': 'team', '--agent-color': 'color',
+  '--parent-session-id': 'parentSessionId', '--agent-type': 'agentType', '--model': 'model' };
+const SAFE_ARG = /^[A-Za-z0-9_.@:[\]-]+$/;
+
+function parseMate(args) {
+  const a = String(args || '').trim().split(/\s+/);
+  const out = {};
+  for (let i = 0; i < a.length - 1; i++) if (MATE_FLAGS[a[i]] && SAFE_ARG.test(a[i + 1])) out[MATE_FLAGS[a[i]]] = a[i + 1];
+  return out.agentId && out.name && out.team ? out : null;
+}
+
+const projectDir = (cwd) => path.join(claudeDir(), 'projects', String(cwd).replace(/[^A-Za-z0-9]/g, '-'));
+
+// The newest of the 60 latest transcripts of that folder whose start names this teammate and team. A transcript
+// removed while this runs is skipped. since: when the teammate's process started; a transcript last written before then
+// is an earlier teammate's of the same name and team, never this one's.
+function mateSessionLocal(cwd, name, team, since) {
+  return mateSessionIn(projectDir(cwd), name, team, since);
+}
+
+function mateSessionIn(dir, name, team, since) {
+  const gone = (e) => {
+    if (e.code !== 'ENOENT') throw e;
+    return null;
+  };
+  let files;
+  try {
+    files = fs.readdirSync(dir).filter((f) => /^[0-9a-f-]{36}\.jsonl$/i.test(f));
+  } catch (e) {
+    return gone(e);
+  }
+  const aged = [];
+  for (const f of files) {
+    try {
+      aged.push({ f, m: fs.statSync(path.join(dir, f)).mtimeMs });
+    } catch (e) {
+      gone(e);
+    }
+  }
+  aged.sort((x, y) => y.m - x.m);
+  const want = [`"agentName":${JSON.stringify(name)}`, `"teamName":${JSON.stringify(team)}`];
+  const buf = Buffer.alloc(65536);
+  for (const { f } of aged.slice(0, 60).filter((x) => !Number.isFinite(since) || x.m >= since - 2000)) {
+    let fd;
+    try {
+      fd = fs.openSync(path.join(dir, f), 'r');
+    } catch (e) {
+      gone(e);
+      continue;
+    }
+    let n;
+    try {
+      n = fs.readSync(fd, buf, 0, buf.length, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const head = buf.toString('utf8', 0, n);
+    if (want.every((w) => head.includes(w))) return f.slice(0, 36);
+  }
+  return null;
+}
+
+// The teammate whose conversation this is ({ name, team }), when it is the newest transcript of its folder naming that
+// teammate: the conversation a process running as that teammate holds. Null for any other conversation.
+function mateOfConversation(sessionId) {
+  const file = transcriptOf(sessionId);
+  if (!file) return null;
+  const buf = Buffer.alloc(65536);
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  }
+  let n;
+  try {
+    n = fs.readSync(fd, buf, 0, buf.length, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const head = buf.toString('utf8', 0, n);
+  const name = /"agentName":("(?:[^"\\]|\\.)*")/.exec(head);
+  const team = /"teamName":("(?:[^"\\]|\\.)*")/.exec(head);
+  if (!name || !team) return null;
+  const mate = { name: JSON.parse(name[1]), team: JSON.parse(team[1]) };
+  return mateSessionIn(path.dirname(file), mate.name, mate.team) === sessionId ? mate : null;
+}
+
+/* Every pane identity needed before explicitly shutting down a team. The process tree is collected once, then every pane
+   is resolved from that table. Remote registry and teammate transcript ids are fetched in one targeted batch. */
+async function teamSessions(id, opts) {
+  const wholeSession = !(opts && attachIsWindow(opts.attach));
+  const inventory = await paneInventory(id, opts, wholeSession);
+  if (!inventory.exists) return { exists: false, panes: [] };
+  const { panes: list, remote } = inventory;
+  let procs = [];
+  if (remote) {
+    const ps = await sshExec(remote.host, ['ps', '-axww', '-o', 'pid=,ppid=,args=']);
+    if (ps.code !== 0) throw new Error(`could not read team processes on ${remote.host}: ${ps.stderr}`);
+    for (const line of ps.stdout.split('\n')) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+      if (m) procs.push({ pid: Number(m[1]), ppid: Number(m[2]), args: m[3] });
+    }
+  } else {
+    procs = await psAll();
+  }
+  const paneOf = new Map(list.filter((p) => Number.isInteger(p.panePid) && p.panePid > 1).map((p) => [p.panePid, p]));
+  const owner = new Map(paneOf);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const p of procs) if (!owner.has(p.pid) && owner.has(p.ppid)) { owner.set(p.pid, owner.get(p.ppid)); grew = true; }
+  }
+  const under = new Map(list.map((p) => [p.paneId, []]));
+  for (const q of procs) {
+    const pane = owner.get(q.pid);
+    if (pane) under.get(pane.paneId).push(q);
+  }
+  const mates = list.map((p) => {
+    let mate = null;
+    for (const q of under.get(p.paneId) || []) if (!mate) { mate = parseMate(q.args); if (mate) mate.start = q.start; }
+    return mate ? { ...mate, cwd: p.cwd } : null;
+  });
+  const registry = new Map(), mateSessions = new Map();
+  if (remote) {
+    const pids = [...new Set([...under.values()].flat().map((p) => p.pid))];
+    const mateArgs = mates.flatMap((m, i) => (m ? [String(i), m.cwd, m.name, m.team] : []));
+    const script = `while [ "$#" -gt 0 ] && [ "$1" != -- ]; do p=$1; shift; ` +
+      `s=$(sed -n 's/.*"sessionId"[[:space:]]*:[[:space:]]*"\\([0-9a-fA-F-]*\\)".*/\\1/p' "$HOME/.claude/sessions/$p.json" 2>/dev/null | head -n 1); ` +
+      `[ -n "$s" ] && printf 'R\\t%s\\t%s\\n' "$p" "$s"; done; [ "\${1-}" = -- ] && shift; ` +
+      `while [ "$#" -ge 4 ]; do i=$1; cwd=$2; name=$3; team=$4; shift 4; ` +
+      `d="$HOME/.claude/projects/$(printf %s "$cwd" | sed 's/[^A-Za-z0-9]/-/g')"; s=; ` +
+      `if cd "$d" 2>/dev/null; then for f in $(ls -1t *.jsonl 2>/dev/null | head -n 60); do ` +
+      `head -c 65536 "$f" | grep -qF "\\"agentName\\":\\"$name\\"" || continue; ` +
+      `head -c 65536 "$f" | grep -qF "\\"teamName\\":\\"$team\\"" || continue; s=\${f%.jsonl}; break; done; fi; ` +
+      `[ -n "$s" ] && printf 'M\\t%s\\t%s\\n' "$i" "$s"; done; :`;
+    const got = await sshExec(remote.host, ['sh', '-c', script, 'sh', ...pids.map(String), '--', ...mateArgs]);
+    if (got.code !== 0) throw new Error(`could not read team conversations on ${remote.host}: ${got.stderr}`);
+    for (const line of got.stdout.split('\n')) {
+      const f = line.split('\t');
+      if (f[0] === 'R' && /^\d+$/.test(f[1]) && UUID_RE.test(f[2] || '')) registry.set(Number(f[1]), f[2].toLowerCase());
+      if (f[0] === 'M' && /^\d+$/.test(f[1]) && UUID_RE.test(f[2] || '')) mateSessions.set(Number(f[1]), f[2].toLowerCase());
+    }
+  }
+  const resolved = list.map((p, i) => {
+    const mate = mates[i];
+    let sessionId = mate ? (remote ? mateSessions.get(i) : mateSessionLocal(p.cwd, mate.name, mate.team, mate.start)) : null;
+    if (!sessionId) for (const q of under.get(p.paneId) || []) {
+      sessionId = remote ? registry.get(q.pid) || sessionFromArgs(q.args) : sessionOfProcess(q);
+      if (sessionId) break;
+    }
+    return { paneId: p.paneId, panePid: p.panePid, sessionId: sessionId || null, sessionTmuxId: p.sessionId,
+      windowId: p.windowId, windowIndex: p.windowIndex, windowActive: p.windowActive, windowLayout: p.windowLayout,
+      windowName: p.windowName, windowWidth: p.windowWidth, windowHeight: p.windowHeight, index: p.index, active: p.active, left: p.left, top: p.top, width: p.width, height: p.height,
+      cwd: p.cwd, command: p.command, title: p.title, mate: mate ? { agentId: mate.agentId, name: mate.name, team: mate.team,
+        color: mate.color || '', parentSessionId: mate.parentSessionId || '', agentType: mate.agentType || '', model: mate.model || '' } : null };
+  });
+  return { exists: true, panes: resolved };
+}
+
+async function teammate(id, paneId, opts) {
+  if (!sanitize(id) || !PANE_RE.test(String(paneId))) return null;
+  const remote = await remoteAt(id, opts);
+  const at = await runner(remote)(['display-message', '-p', '-t', String(paneId), '#{pane_pid}\t#{pane_current_path}']);
+  if (at.code !== 0) {
+    if (noServer(at.stderr) || noTarget(at.stderr)) return null;
+    throw new Error('tmux display-message: ' + at.stderr);
+  }
+  const [pid, ...rest] = at.stdout.replace(/\n$/, '').split('\t');
+  const cwd = rest.join('\t');
+  if (!/^\d+$/.test(pid)) return null;
+  // The pane's process, and its children in case a shell sits in between, each line its start (C locale) then its
+  // command line. Here ps is asked up to three times: under a heavy load it can take longer than 5 s (orch's E10, F5 and
+  // F6 at load 72-118).
+  const script = `LC_ALL=C; export LC_ALL; ps -ww -o lstart=,args= -p ${pid}; for c in $(pgrep -P ${pid}); do ps -ww -o lstart=,args= -p "$c"; done`;
+  let ps = null;
+  for (let tries = 1; !ps; tries++) {
+    try {
+      ps = remote ? await sshExec(remote.host, ['sh', '-c', script]) : await exec('/bin/sh', ['-c', script], 5000);
+    } catch (e) {
+      if (remote || !e.timedOut || tries === 3) throw e;
+    }
+  }
+  let mate = null, since = NaN;
+  for (const line of ps.stdout.split('\n')) {
+    if (mate) break;
+    mate = parseMate(line);
+    if (mate) since = Date.parse(line.trim().split(/\s+/).slice(0, 5).join(' '));
+  }
+  if (!mate) return null;
+  mate.cwd = cwd;
+  if (remote) {
+    const dir = '.claude/projects/' + cwd.replace(/[^A-Za-z0-9]/g, '-');
+    const has = (text) => `head -c 65536 "$f" | grep -qF ${shq(text)}`;
+    const find = `cd "$HOME"/${shq(dir)} 2>/dev/null && ls -t | head -n 60 | while read f; do ` +
+      `${has(`"agentName":${JSON.stringify(mate.name)}`)} && ${has(`"teamName":${JSON.stringify(mate.team)}`)} && { echo "$f"; break; }; done`;
+    const f = (await sshExec(remote.host, ['sh', '-c', find])).stdout.trim();
+    mate.sessionId = /^[0-9a-f-]{36}\.jsonl$/i.test(f) ? f.slice(0, 36) : null;
+  } else {
+    mate.sessionId = mateSessionLocal(cwd, mate.name, mate.team, since);
+  }
+  return mate;
+}
+
+// Moves one pane of flow_<id> into a new session flow_<newId>: a placeholder session is created
+// detached, the pane is swapped into it, and the placeholder (now sitting in the team) is killed.
+async function breakPane(id, paneId, newId) {
+  const sid = sanitize(id);
+  const nid = sanitize(newId);
+  if (!sid || !nid) return { ok: false, error: 'terminal id is empty' };
+  if (sid === nid) return { ok: false, error: 'the new terminal id must differ from the team id' };
+  if (!PANE_RE.test(String(paneId))) return { ok: false, error: `pane id must look like %12, got ${paneId}` };
+  const remote = await remoteAt(id);
+  const run = runner(remote);
+  const fresh = 'flow_' + nid;
+  const listed = await run(['list-panes', '-t', windowTarget(sessionTarget(sid, remote)), '-F',
+    '#{pane_id}\t#{window_width}\t#{window_height}\t#{pane_current_path}']);
+  if (listed.code !== 0) return { ok: false, error: `terminal ${id} is not running (${listed.stderr})` };
+  const rows = listed.stdout.split('\n').filter(Boolean).map((l) => l.split('\t'));
+  const pane = rows.find((r) => r[0] === paneId);
+  if (!pane) return { ok: false, error: `pane ${paneId} is not in terminal ${id}` };
+  if (rows.length < 2) return { ok: false, error: 'a team needs at least two panes to break one out' };
+  const taken = await run(['has-session', '-t', '=' + fresh]);
+  if (taken.code === 0) return { ok: false, error: `terminal ${newId} already exists` };
+  const made = await run(['new-session', '-d', '-s', fresh, '-x', pane[1], '-y', pane[2], '-c', pane.slice(3).join('\t') || HOME,
+    '-P', '-F', '#{pane_id}', 'cat']);
+  if (made.code !== 0) return { ok: false, error: 'tmux new-session: ' + made.stderr };
+  const placeholder = made.stdout.trim();
+  const swapped = await run(['swap-pane', '-d', '-s', paneId, '-t', placeholder]);
+  if (swapped.code !== 0) {
+    const undo = await run(['kill-session', '-t', '=' + fresh]);
+    if (undo.code !== 0) console.error(`[flow] could not remove placeholder session ${fresh}: ${undo.stderr}`);
+    return { ok: false, error: 'tmux swap-pane: ' + swapped.stderr };
+  }
+  const killed = await run(['kill-pane', '-t', placeholder]);
+  if (killed.code !== 0) return { ok: false, error: `moved the pane but the placeholder ${placeholder} is still in the team: ${killed.stderr}` };
+  if (remote) remotes.set(nid, { host: remote.host, attach: null, own: remote.own, located: true });
+  return { ok: true, error: null };
+}
+
+// Moves flow_<srcId>'s active pane into flow_<dstId>'s current window.
+async function joinPane(wcId, srcId, dstId) {
+  const s = sanitize(srcId);
+  const d = sanitize(dstId);
+  if (!s || !d) return { ok: false, error: 'terminal id is empty' };
+  if (s === d) return { ok: false, error: 'a terminal cannot be joined into itself' };
+  const rs = await remoteAt(srcId);
+  const rd = await remoteAt(dstId);
+  if (!!rs !== !!rd || (rs && rd && rs.host !== rd.host)) return { ok: false, error: 'both terminals must run on the same machine' };
+  if (rs && rd && rs.own !== rd.own) return { ok: false, error: 'both terminals must run in the same tmux server' };
+  const run = runner(rs);
+  const src = await run(['display-message', '-p', '-t', windowTarget(sessionTarget(s, rs)), '#{pane_id}']);
+  if (src.code !== 0) return { ok: false, error: `terminal ${srcId} is not running (${src.stderr})` };
+  const dst = await run(['list-panes', '-t', windowTarget(sessionTarget(d, rd)), '-F', '#{pane_id}']);
+  if (dst.code !== 0) return { ok: false, error: `terminal ${dstId} is not running (${dst.stderr})` };
+  const dstPanes = dst.stdout.split('\n').filter(Boolean);
+  const mine = clients.get(keyOf(wcId, String(srcId)));
+  if (mine) mine.quietExit = true;
+  const args = dstPanes.length === 1
+    ? ['join-pane', '-d', '-h', '-s', src.stdout.trim(), '-t', dstPanes[0]]
+    : ['join-pane', '-d', '-v', '-s', src.stdout.trim(), '-t', dstPanes[dstPanes.length - 1]];
+  const r = await run(args);
+  if (r.code !== 0) {
+    if (mine) mine.quietExit = false;
+    return { ok: false, error: 'tmux join-pane: ' + r.stderr };
+  }
+  return { ok: true, error: null };
+}
+
+/* The Claude Code conversation running in each of these local terminals right now, started by Flow or typed by hand
+   (claude --resume <id> in a shell), as { terminal id: session id }; a terminal with no claude running is left out.
+   A lead before its teammates. One tmux and one ps for all of them. */
+async function liveSessions(ids) {
+  const want = new Map();   // tmux session name -> terminal id
+  for (const id of Array.isArray(ids) ? ids : []) {
+    const sid = sanitize(id);
+    if (sid) want.set('flow_' + sid, String(id));
+  }
+  if (!want.size) return {};
+  const r = await runLocal(['list-panes', '-a', '-F', '#{session_name}\t#{pane_pid}\t#{pane_current_path}']);
+  if (r.code !== 0) {
+    if (noServer(r.stderr)) return {};
+    throw new Error('tmux list-panes -a: ' + r.stderr);
+  }
+  const panes = new Map(), termOf = new Map();   // pane pid -> its folder; pane pid -> its terminal id
+  for (const line of r.stdout.split('\n')) {
+    const [name, pid, ...dir] = line.split('\t');
+    if (!want.has(name) || !Number.isInteger(Number(pid)) || Number(pid) <= 1) continue;
+    panes.set(Number(pid), dir.join('\t'));
+    termOf.set(Number(pid), want.get(name));
+  }
+  const found = await claudesUnder(panes), out = {};
+  for (const id of new Set(termOf.values())) {
+    const best = terminalClaude(found.filter((p) => termOf.get(p.pane) === id));
+    if (best) out[id] = best.sessionId;
+  }
+  return out;
+}
+
+/* What leads the pane titles of each of these local terminals, as { terminal id: glyph }, from one tmux call: Claude Code
+   starts its title with a spinner frame while it works and ✳ when its turn is over (claude 2.1.280 REPL.tsx
+   TITLE_ANIMATION_FRAMES, TITLE_STATIC_PREFIX). A team's panes: a working one first, else an idle one. Terminals with no
+   such glyph, or no session, are left out. */
+const TITLE_GLYPH = /^([\u2800-\u28ff✳])\s/;
+async function titles(ids) {
+  const want = new Map();
+  for (const id of Array.isArray(ids) ? ids : []) {
+    const sid = sanitize(id);
+    if (sid) want.set('flow_' + sid, String(id));
+  }
+  if (!want.size) return {};
+  const r = await runLocal(['list-panes', '-a', '-F', '#{session_name}\t#{pane_title}']);
+  if (r.code !== 0) {
+    if (noServer(r.stderr)) return {};
+    throw new Error('tmux list-panes -a: ' + r.stderr);
+  }
+  const out = {};
+  for (const line of r.stdout.split('\n')) {
+    const tab = line.indexOf('\t');
+    const id = tab > 0 ? want.get(line.slice(0, tab)) : null;
+    const m = id ? TITLE_GLYPH.exec(line.slice(tab + 1)) : null;
+    if (!m || out[id] && out[id] !== '✳') continue;
+    out[id] = m[1];
+  }
+  return out;
+}
+
+// ---------- hibernating (batch 29) ----------
+
+/* A Claude window of a workspace the owner is not using hibernates (owner, Nov 23: 75 Claudes and their helpers used
+   43 GB): its Claude and everything under its pane end, so it uses no memory, and <userData>/hibernated/<id>.json keeps
+   what brings the same conversation back in the same window: the conversation, its folder, the exact launcher and model,
+   the last screen and the text typed in the input box but not sent. A stopped process would keep its memory, so nothing
+   is frozen. One window hibernates at a time and one wakes at a time, each in its terminal's turn (inTurn). */
+const ACTIVE_MS = 120000;     // a conversation written this recently is in use
+const EXIT_MS = 20000;        // the processes of a hibernated window get this long to exit, then SIGTERM
+const TERM_MS = 5000;         // and this long after it, then SIGKILL
+const BOX_MS = 90000;         // a woken Claude gets this long to show its input box; the next wake waits for it
+const BOX_POLL_MS = 300;
+// Claude Code takes one input of more than 800 characters as a paste ([Pasted text #1], claude 2.1.296), so a draft is
+// typed back in pieces.
+const DRAFT_PIECE = 200;
+const WORKING = /esc to interrupt|ctrl\+c to interrupt/;
+// in the command line of every Bash tool command Claude Code runs, foreground or background
+const SNAPSHOTS = '/.claude/shell-snapshots/';
+// what a launcher's command line keeps for the wake, by whether it takes a value
+const KEPT_FLAGS = new Map([['--model', true], ['--profile', true], ['--settings', true], ['--setting-sources', true],
+  ['--permission-mode', true], ['--add-dir', true], ['--dangerously-skip-permissions', false]]);
+// the settings file claudeglm passes to the Claude it execs, and the flags it adds there itself
+const GLM_SETTINGS = path.join(HOME, '.claudeglm', 'claude-config', 'settings.json');
+const GLM_OWN = new Set(['--setting-sources', '--settings', '--dangerously-skip-permissions']);
+const INTERPRETER = /^(?:python[\d.]*|node|bun|deno|ruby|perl|bash|sh|zsh|dash|env)$/i;
+const PS_LINE = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d+)\s(.*)$/;
+const sleepDir = () => (cfg.userData ? path.join(cfg.userData, 'hibernated') : null);
+const recordFile = (sid) => (sleepDir() ? path.join(sleepDir(), sid + '.json') : null);
+const hasRecord = (sid) => !!recordFile(sid) && fs.existsSync(recordFile(sid));
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let tidied = Promise.resolve();
+
+function readRecord(sid) {
+  const file = recordFile(sid);
+  if (!file) return null;
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  }
+  let r = null;
+  try {
+    r = JSON.parse(text);
+  } catch (e) {
+    if (!(e instanceof SyntaxError)) throw e;
+  }
+  if (r && typeof r === 'object' && UUID_RE.test(String(r.sessionId))) return r;
+  console.error(`[flow] ${file} is not a hibernation record, so its window wakes as a plain resume`);
+  return null;
+}
+
+function writeRecord(sid, record) {
+  fs.mkdirSync(sleepDir(), { recursive: true, mode: 0o700 });
+  const tmp = `${recordFile(sid)}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, recordFile(sid));
+}
+
+function dropRecord(sid) {
+  const file = recordFile(sid);
+  if (!file) return;
+  try {
+    fs.unlinkSync(file);
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+}
+
+// fn runs once everything queued before it has settled
+const sleeps = { last: Promise.resolve() };
+const wakes = { last: Promise.resolve() };
+function queued(q, fn) {
+  const p = q.last.then(fn, fn);
+  q.last = p.catch(() => {});
+  return p;
+}
+
+// Processes as ps shows them: pid, parent, state, start time (in the C locale, so a pid taken by a later process is never
+// taken for the one it was) and command line. Every process, or only these pids.
+async function processTable(pids) {
+  const ps = await exec('/bin/ps', ['-ww', ...(pids ? ['-p', pids.join(',')] : ['-ax']), '-o', 'pid=,ppid=,stat=,lstart=,args='], 10000, { LC_ALL: 'C' });
+  // ps -p of pids that are all gone exits 1 with nothing to say
+  if (ps.code !== 0 && (!pids || ps.stderr)) throw new Error('ps: ' + (ps.stderr || `exit code ${ps.code}`));
+  const procs = [];
+  for (const line of ps.stdout.split('\n')) {
+    const m = PS_LINE.exec(line);
+    if (m) procs.push({ pid: Number(m[1]), ppid: Number(m[2]), stat: m[3], start: m[4], args: m[5] });
+  }
+  return procs;
+}
+
+// root and every process under it
+function treeOf(procs, root) {
+  const under = new Set([root]);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const p of procs) if (!under.has(p.pid) && under.has(p.ppid)) { under.add(p.pid); grew = true; }
+  }
+  return procs.filter((p) => under.has(p.pid));
+}
+
+// The claude a pane runs, nearest the pane first, one with a registry entry before one that names its conversation only
+// in its arguments: a launcher does, and so does a claude that has moved to another conversation since (/resume, /clear).
+function holderIn(tree, panePid) {
+  const kids = new Map();
+  for (const p of tree) {
+    if (!kids.has(p.ppid)) kids.set(p.ppid, []);
+    kids.get(p.ppid).push(p);
+  }
+  let named = null;
+  for (let level = tree.filter((p) => p.pid === panePid); level.length; level = level.flatMap((p) => kids.get(p.pid) || [])) {
+    for (const p of level) {
+      const q = { pid: p.pid, start: Date.parse(p.start), args: p.args }, id = registeredSession(q), own = id && registryOf(q);
+      if (own) return { ...p, sessionId: id, cwd: typeof own.cwd === 'string' && own.cwd.startsWith('/') ? own.cwd : '' };
+      const s = !named && sessionFromArgs(p.args);
+      if (s) named = { ...p, sessionId: s, cwd: '' };
+    }
+  }
+  return named;
+}
+
+// What a command line runs: its program, or the script an interpreter runs (a launcher's #! line). shell: a shell or an
+// interpreter running a command line (-c) or waiting for input.
+function programOf(args) {
+  const a = String(args || '').trim().split(/\s+/);
+  if (!INTERPRETER.test(path.basename(a[0] || '').replace(/^-/, ''))) return { file: a[0] || '', rest: a.slice(1), shell: false };
+  let i = 1;
+  if (path.basename(a[0]) === 'env') {
+    while (i < a.length && (a[i].startsWith('-') || /^\w+=/.test(a[i]))) i++;
+    return i < a.length ? programOf(a.slice(i).join(' ')) : { file: a[0], rest: [], shell: true };
+  }
+  let command = false;
+  for (; i < a.length && a[i].startsWith('-'); i++) if (/^-[a-z]*c[a-z]*$/i.test(a[i])) command = true;
+  return command || i >= a.length ? { file: a[0], rest: [], shell: true } : { file: a[i], rest: a.slice(i + 1), shell: false };
+}
+
+function keptFlags(words, codex) {
+  const out = [];
+  for (let i = 0; i < words.length; i++) {
+    const eq = words[i].startsWith('--') ? words[i].indexOf('=') : -1;
+    const flag = eq > 0 ? words[i].slice(0, eq) : words[i];
+    if (!KEPT_FLAGS.has(flag) || (flag === '--profile' && !codex)) continue;
+    if (!KEPT_FLAGS.get(flag)) {
+      if (eq < 0) out.push(flag);
+      continue;
+    }
+    let value = eq > 0 ? words[i].slice(eq + 1) : '';
+    if (eq < 0 && i + 1 < words.length && !words[i + 1].startsWith('-')) value = words[++i];
+    // --settings is kept as a path, never inline JSON (ps joins its words with spaces)
+    if (value && !(flag === '--settings' && /^[{[]/.test(value))) out.push(flag, value);
+  }
+  return out;
+}
+
+// The launcher a window's Claude came from, as the wake runs it ({ file, args, style }), or null for one Flow does not
+// know. It is the topmost process from the pane down to the claude that is not a shell: ~/bin/claude's router-client,
+// claudeglm, claudecodex, or the claude itself.
+function launcherIn(tree, claude, panePid) {
+  const byPid = new Map(tree.map((p) => [p.pid, p]));
+  let top = claude;
+  for (let p = claude; p.pid !== panePid && byPid.has(p.ppid);) {
+    p = byPid.get(p.ppid);
+    if (!programOf(p.args).shell) top = p;
+  }
+  const { file, rest } = programOf(top.args), name = path.basename(file);
+  if (name === 'claudecodex') return { file, args: keptFlags(rest, true), style: 'subcommand' };
+  if (name === 'claudeglm') return { file, args: keptFlags(rest, false), style: 'flag' };
+  // claudeglm execs Claude Code in its own place (on the Mac), so no process names it: its Claude carries claudeglm's
+  // --settings, and the wake runs claudeglm with the flags claudeglm does not add itself
+  if (flagValue(rest, '--settings') === GLM_SETTINGS) {
+    const glm = [path.join(HOME, '.local', 'bin', 'claudeglm')].find(isExecutable) || whichIn('claudeglm', cfg.env && cfg.env.PATH);
+    return glm ? { file: glm, args: withoutFlags(keptFlags(rest, false), GLM_OWN), style: 'flag' } : null;
+  }
+  // router-client or a Claude binary (claude.pre-router is ~/bin/claude's own fallback, MAC_NOTES 74 d): the wake runs
+  // resolveClaude(), so ~/bin/claude and its router check run again
+  if (top.pid === claude.pid || ['router-client', 'claude', 'claude.pre-router'].includes(name)) return { file: resolveClaude(), args: keptFlags(rest, false), style: 'flag' };
+  return null;
+}
+
+function flagValue(words, flag) {
+  for (let i = 0; i < words.length; i++) {
+    if (words[i].startsWith(flag + '=')) return words[i].slice(flag.length + 1);
+    if (words[i] === flag) return i + 1 < words.length ? words[i + 1] : '';
+  }
+  return null;
+}
+
+// kept (keptFlags' output) without the flags in drop, and their values
+function withoutFlags(kept, drop) {
+  const out = [];
+  for (let i = 0; i < kept.length;) {
+    const n = KEPT_FLAGS.get(kept[i]) ? 2 : 1;
+    if (!drop.has(kept[i])) out.push(...kept.slice(i, i + n));
+    i += n;
+  }
+  return out;
+}
+
+const zshWord = (s) => (/^[\w@%+:,./-][\w@%+=:,./-]*$/.test(s) ? s : shq(s));
+// The command a woken window runs in its login shell, { line, file }, or { error }; file is the launcher it runs, null for
+// a subcommand launcher (claudecodex takes Claude's own flags only after `--`, which would start a session, so it is
+// never asked for its capabilities). A flag launcher other than claudeglm is Claude itself, so resolveClaude() runs it,
+// as for a window with no record. forkFrom: a fork with no transcript of its own yet starts as that fork again, as
+// openNow starts it.
+function wakeLine(record, sessionId, forkFrom, extra = '') {
+  const l = record && record.launcher && typeof record.launcher === 'object' ? record.launcher : null;
+  const args = l && Array.isArray(l.args) ? l.args.map(String) : [];
+  if (l && l.style === 'subcommand') {
+    if (!transcriptExists(sessionId)) return { error: `this conversation has no transcript, so ${path.basename(String(l.file))} cannot resume it` };
+    const p = args.indexOf('--profile'), profile = p >= 0 ? args.slice(p, p + 2) : [];
+    const rest = p >= 0 ? [...args.slice(0, p), ...args.slice(p + 2)] : args;
+    return { line: [String(l.file), ...profile, 'resume', sessionId, ...rest].map(zshWord).join(' '), file: null };
+  }
+  const file = l && path.basename(String(l.file)) === 'claudeglm' ? String(l.file) : resolveClaude();
+  return { line: [file, ...args].map(zshWord).join(' ') + claudeArgs(sessionId, true, forkFrom) + extra, file };
+}
+
+const isRule = (line, cols) => line.length >= cols - 1 && /^─+$/.test(line);
+// Claude Code's input box on a plain screen: the lines between the last two full-width rules, when the first starts with
+// its prompt and a space (❯, or ! in shell mode; claude 2.1.296 draws a no-break space). null when there is none.
+function inputBox(plain, cols) {
+  const lines = plain.split('\n'), rules = [];
+  lines.forEach((l, i) => { if (isRule(l, cols)) rules.push(i); });
+  if (rules.length < 2) return null;
+  const box = lines.slice(rules[rules.length - 2] + 1, rules[rules.length - 1]);
+  return box.length && /^[❯!](?:[  ]|$)/.test(box[0]) ? box : null;
+}
+
+// The text in it, not sent. Continuation lines lose their 2-space indent and lines join with one space: Claude Code wraps
+// long input itself, so a wrap and a typed line break look the same, and a typed line break comes back as a space.
+function draftIn(box) {
+  if (!box) return '';
+  const first = box[0].replace(/^❯[  ]?/, '').replace(/^![  ]?/, '!');
+  return [first, ...box.slice(1).map((l) => l.replace(/^ {2}/, ''))].join(' ').replace(/\s+$/, '');
+}
+
+// The unsent prompt a Claude keeps itself (Claude Code's draft auto-save, agent-router cdf31d6, Nov 28): <its config
+// home>/drafts/<session id>.json, which `--resume` puts back in its input box with its collapsed pastes and images. The
+// text as Flow reads a box ('!' first in shell mode), or null when that Claude keeps none.
+async function keptDraft(pid, sessionId) {
+  let env = '';
+  if (process.platform === 'linux') {
+    try {
+      env = fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').join(' ');
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+  } else {
+    env = (await exec('/bin/ps', ['-E', '-ww', '-o', 'command=', '-p', String(pid)], 10000)).stdout || '';
+  }
+  const m = /(?:^|\s)CLAUDE_CONFIG_DIR=(\S+)/.exec(env);
+  let o = null;
+  try {
+    o = JSON.parse(fs.readFileSync(path.join(m ? m[1] : path.join(HOME, '.claude'), 'drafts', `${sessionId}.json`), 'utf8'));
+  } catch (e) {
+    if (e.code === 'ENOENT' || e instanceof SyntaxError) return null;
+    throw e;
+  }
+  return o && o.v === 1 && typeof o.text === 'string' ? (o.mode === 'bash' ? '!' : '') + o.text : null;
+}
+const sameDraft = (a, b) => String(a).replace(/\s+/g, ' ').trim() === String(b).replace(/\s+/g, ' ').trim();
+
+// Claude Code shows at most about half the pane of its input box (claude 2.1.296: rows / 2 - 5 lines) and scrolls a longer
+// draft, so a box of three lines or more is read again with the window 1000 rows tall: the longest read once Claude has
+// drawn it there. The session ends next, or gets its size back (sizeBack). { draft, grown }
+async function wholeDraft(t, cols, rows, box, run = runLocal) {
+  const shown = draftIn(box);
+  if (!shown || box.length < Math.min(3, Math.floor(rows / 2) - 5)) return { draft: shown, grown: false };
+  const grown = await run(['resize-window', '-t', t, '-x', String(cols), '-y', '1000']);
+  if (grown.code !== 0) throw new Error('tmux resize-window: ' + grown.stderr);
+  const start = Date.now();
+  let draft = shown, last = null, same = 0;
+  while (Date.now() - start < 3000) {
+    await pause(150);
+    const c = await run(['capture-pane', '-p', '-t', t]);
+    if (c.code !== 0) throw new Error('tmux capture-pane: ' + c.stderr);
+    const d = draftIn(inputBox(c.stdout, cols));
+    if (d.length > draft.length) draft = d;
+    same = d === last ? same + 1 : 0;
+    last = d;
+    if (same >= 2 && Date.now() - start >= 600) break;
+  }
+  return { draft, grown: true };
+}
+
+async function sizeBack(t, width, height, run = runLocal) {
+  const r = await run(['resize-window', '-t', t, '-x', String(width), '-y', String(height), ';', 'set-option', '-w', '-u', '-t', t, 'window-size']);
+  // a session ended meanwhile (its window's x) has no size to get back
+  if (r.code !== 0 && !noServer(r.stderr) && !noTarget(r.stderr)) console.error(`[flow] could not give ${t} its size back after reading its draft: ${r.stderr}`);
+}
+
+// Whether the conversation was written since then: its transcript, or any file under the folder of the same name next to
+// it (its subagents' transcripts).
+function writtenSince(file, since) {
+  const recent = (p) => {
+    try {
+      return fs.statSync(p).mtimeMs >= since;
+    } catch (e) {
+      if (e.code === 'ENOENT') return false;
+      throw e;
+    }
+  };
+  const walk = (dir, depth) => {
+    let list;
+    try {
+      list = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (e) {
+      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false;
+      throw e;
+    }
+    return list.some((d) => (d.isDirectory() ? depth < 4 && walk(path.join(dir, d.name), depth + 1) : recent(path.join(dir, d.name))));
+  };
+  return recent(file) || walk(file.replace(/\.jsonl$/, ''), 0);
+}
+
+// Waits for every process that ran under a hibernated window's pane to exit: EXIT_MS, then SIGTERM, TERM_MS later SIGKILL,
+// each logged. A pid is signalled only while ps shows it with the start time it had (it may be another process's by then).
+async function untilGone(id, tree) {
+  let left = tree;
+  const settle = async (ms) => {
+    const until = Date.now() + ms;
+    while (left.some((p) => alive(p.pid)) && Date.now() < until) await pause(100);
+    if (!left.length) return;
+    const now = new Map((await processTable(left.map((p) => p.pid))).map((p) => [p.pid, p]));
+    left = left.filter((p) => { const q = now.get(p.pid); return !!q && q.start === p.start && !q.stat.startsWith('Z'); });
+  };
+  await settle(EXIT_MS);
+  for (const [sig, after, ms] of [['SIGTERM', `${EXIT_MS / 1000} s after its session ended`, TERM_MS], ['SIGKILL', `${TERM_MS / 1000} s after SIGTERM`, 2000]]) {
+    if (!left.length) return;
+    for (const p of left) {
+      console.error(`[flow] hibernating ${id}: process ${p.pid} (${p.args.slice(0, 200)}) was still running ${after}; sending ${sig}`);
+      try {
+        process.kill(p.pid, sig);
+      } catch (e) {
+        if (e.code !== 'ESRCH') throw e;
+      }
+    }
+    await settle(ms);
+  }
+  for (const p of left) console.error(`[flow] hibernating ${id}: process ${p.pid} (${p.args.slice(0, 200)}) did not exit after SIGKILL`);
+}
+
+// { ok: true, at, sessionId } once the window's Claude and every process under its pane are gone and its record is
+// written, or { ok: false, reason } with nothing changed: the renderer's view can be old, so all of it is checked here.
+// byHand: the owner asked for it, so a conversation written in the last ACTIVE_MS (a Claude just started or woken
+// writes its title and cost lines) does not keep it awake; working, a command running and the draft still do.
+async function hibernateNow(id, ended, byHand, space) {
+  const sid = sanitize(id);
+  const no = (reason) => ({ ok: false, reason });
+  if (!sid) return no('terminal id is empty');
+  if (remotes.has(sid)) return no('runs on another host');
+  if (!cfg.tmux) return no('tmux was not found');
+  if (!sleepDir()) return no('flow has no folder for hibernation records');
+  const name = 'flow_' + sid, t = `=${name}:`;
+  const listed = await runLocal(['list-panes', '-s', '-t', '=' + name, '-F', '#{pane_pid}\t#{pane_width}\t#{pane_height}\t#{window_width}\t#{window_height}\t#{pane_current_path}']);
+  if (listed.code !== 0) {
+    if (noServer(listed.stderr) || noTarget(listed.stderr)) return no('not running');
+    throw new Error('tmux list-panes: ' + listed.stderr);
+  }
+  const panes = listed.stdout.split('\n').filter(Boolean);
+  if (panes.length !== 1) return no(panes.length ? 'more than one pane' : 'not running');
+  const fields = panes[0].split('\t');
+  const [panePid, cols, rows, width, height] = fields.slice(0, 5).map(Number);
+  const paneDir = fields.slice(5).join('\t');
+  const tree = treeOf(await processTable(), panePid);
+  const claude = holderIn(tree, panePid);
+  if (!claude) return no('no claude running');
+  if (parseMate(claude.args)) return no('a teammate');
+  const launcher = launcherIn(tree, claude, panePid);
+  if (!launcher) return no('unknown launcher');
+  const plain = await runLocal(['capture-pane', '-p', '-t', t]);
+  if (plain.code !== 0) throw new Error('tmux capture-pane: ' + plain.stderr);
+  if (WORKING.test(plain.stdout)) return no('working');
+  const snapshots = path.join(claudeDir(), 'shell-snapshots') + '/';
+  if (treeOf(tree, claude.pid).some((p) => p.pid !== claude.pid && (p.args.includes(SNAPSHOTS) || p.args.includes(snapshots)))) return no('running a command');
+  const transcript = transcriptOf(claude.sessionId);
+  if (!byHand && transcript && writtenSince(transcript, Date.now() - ACTIVE_MS)) return no('recently active');
+  if (launcher.style === 'subcommand' && !transcript) return no('nothing to resume yet');
+  const screen = await runLocal(['capture-pane', '-p', '-e', '-t', t]);
+  if (screen.code !== 0) throw new Error('tmux capture-pane: ' + screen.stderr);
+  const box = inputBox(plain.stdout, cols);
+  const { draft, grown } = box ? await wholeDraft(t, cols, rows, box) : { draft: '', grown: false };
+  const refuse = async (reason) => {
+    if (grown) await sizeBack(t, width, height);
+    return no(reason);
+  };
+  // A Claude that keeps its own draft (keptDraft) puts it back itself, collapsed pastes and images too; for one that does
+  // not, Flow types the text back, and neither of those can be typed
+  const own = draft ? await keptDraft(claude.pid, claude.sessionId) : null;
+  const kept = own != null && sameDraft(own, draft);
+  if (!kept && draft.includes('[Image #')) return refuse('draft has an image');
+  if (!kept && draft.includes('[Pasted text #')) return refuse('draft has a paste');
+  if (ended()) return refuse(ENDED_FIRST);
+  const cwd = (transcript && cwdIn(await headOf(transcript))) || claude.cwd || paneDir || HOME;
+  const at = Date.now();
+  const record = { id: String(id), sessionId: claude.sessionId, cwd, launcher, screen: screen.stdout, cols, rows, draft, draftKept: kept, at,
+    ...(space || agentSpaces.has(sid) ? { space: space || agentSpaces.get(sid) } : {}) };
+  // The window's tmux clients end without a word: each window shows it hibernated once term:slept comes.
+  const quiet = [...clients.values()].filter((c) => sanitize(c.id) === sid && !c.quiet);
+  for (const c of quiet) {
+    c.quiet = true;
+    c.quietExit = true;
+  }
+  try {
+    await endSession(sid, null, [{ pid: claude.pid, sessionId: claude.sessionId, mate: null }]);
+  } catch (e) {
+    for (const c of quiet) {
+      c.quiet = false;
+      c.quietExit = false;
+    }
+    if (grown) await sizeBack(t, width, height);
+    throw e;
+  }
+  // its screen comes with it, so a window on screen looks hibernated while the processes exit and before the record
+  // exists
+  cfg.notify('term:slept', String(id), at, { screen: record.screen, cols, rows });
+  try {
+    await untilGone(id, tree);
+  } catch (e) {
+    console.error(`[flow] hibernating ${id}: could not check that its processes exited: ${e.message}`);
+  }
+  writeRecord(sid, record);
+  return { ok: true, at, sessionId: claude.sessionId };
+}
+
+const sleepErrors = new Map();   // terminal id -> its last failure, in the log once until it changes or a hibernate works
+function hibernate(id, opts) {
+  const sid = sanitize(id), byHand = !!(opts && opts.byHand), space = opts && opts.space && typeof opts.space === 'object' ? opts.space : null;
+  const at = ends.get(sid) || 0;
+  const ended = () => (ends.get(sid) || 0) !== at;
+  const run = () => queued(sleeps, () => tidied.then(() => cfg.ready).then(() => hibernateNow(String(id), ended, byHand, space)).then((r) => {
+    if (r.ok) sleepErrors.delete(sid);
+    return r;
+  }, (e) => {
+    if (sleepErrors.get(sid) !== e.message) console.error(`[flow] could not hibernate ${id}: ${e.message}`);
+    sleepErrors.set(sid, e.message);
+    return { ok: false, reason: `could not hibernate: ${e.message}` };
+  }));
+  return inTurn(sid, (turns.get(sid) || Promise.resolve()).then(run, run));
+}
+
+// Polls a woken window's pane until its Claude shows the input box: { ok }, { timedOut } after BOX_MS, or { error } once
+// its session has ended or its launcher has exited (the pane then runs the shell started after it).
+async function untilInputBox(name, panePid, ended) {
+  const t = `=${name}:`, until = Date.now() + BOX_MS;
+  for (let n = 1; ; n++) {
+    if (ended()) return { error: ENDED_FIRST };
+    const r = await runLocal(['display-message', '-p', '-t', t, '#{pane_width}', ';', 'capture-pane', '-p', '-t', t]);
+    if (r.code !== 0) return { error: noServer(r.stderr) || noTarget(r.stderr) ? 'its session ended as it started' : 'tmux: ' + r.stderr };
+    const at = r.stdout.indexOf('\n'), screen = r.stdout.slice(at + 1), box = inputBox(screen, Number(r.stdout.slice(0, at)));
+    if (box && box[0].startsWith('❯')) return { ok: true };
+    if (n % 3 === 0) {
+      const ps = await exec('/bin/ps', ['-ww', '-o', 'args=', '-p', String(panePid)], 10000);
+      if (!/ -ilc /.test(ps.stdout)) {
+        const last = screen.split('\n').map((l) => l.trim()).filter(Boolean).pop() || '';
+        return { error: last ? `it exited: ${last.slice(0, 160)}` : 'it exited' };
+      }
+    }
+    if (Date.now() >= until) return { timedOut: true };
+    await pause(BOX_POLL_MS);
+  }
+}
+
+// The workspace agent's Claude, started with no terminal client (a question came before the panel showed it), as openNow
+// starts a Claude: in the folder its conversation ran in, never a second writer on its conversation, with the agent's
+// flags. A hibernated one wakes from its record. { ok, created } or { ok: false, error }.
+async function startAgent(id, opts) {
+  const sid = sanitize(id), name = 'flow_' + sid, o = opts && typeof opts === 'object' ? opts : {};
+  if (!sid) return { ok: false, error: 'terminal id is empty' };
+  if (!UUID_RE.test(String(o.sessionId || ''))) return { ok: false, error: 'sessionId must be a UUID' };
+  if (!o.space || typeof o.space !== 'object') return { ok: false, error: 'not a workspace agent' };
+  await cfg.ready;
+  if (!cfg.tmux) return { ok: false, error: 'tmux was not found (looked for /opt/homebrew/bin/tmux and on PATH)' };
+  const at = ends.get(sid) || 0;
+  const ended = () => (ends.get(sid) || 0) !== at;
+  const run = async () => {
+    if (await hasSession(name)) {
+      await agentExtra(sid, o.space);
+      return { ok: true, created: false };
+    }
+    if (hasRecord(sid)) {
+      const woke = await queued(wakes, () => wakeNow(String(id), { sessionId: o.sessionId, cwd: o.cwd, cols: o.cols, rows: o.rows, space: o.space }, ended));
+      return woke.ok ? { ok: true, created: true } : woke;
+    }
+    const sessionId = String(o.sessionId).toLowerCase();
+    try {
+      await holdersOf(sid, sessionId, ended, () => capabilities(resolveClaude()).then((c) => !!c.liveElsewhere));
+      await untilEnded([sessionId], ended);
+    } catch (e) {
+      return { ok: false, error: e.message, ...(e.retry ? { retry: true } : {}) };
+    }
+    let cwd = o.cwd ? expandHome(String(o.cwd)) : HOME;
+    if (!path.isAbsolute(cwd)) cwd = path.resolve(HOME, cwd);
+    cwd = await conversationFolder(id, startedFrom(sessionId, true, null), cwd);
+    if (!isDir(cwd)) cwd = HOME;
+    let extra;
+    try {
+      extra = await agentExtra(sid, o.space);
+    } catch (e) {
+      return { ok: false, error: `could not start the workspace agent: ${e.message}` };
+    }
+    if (ended()) return { ok: false, error: ENDED_FIRST };
+    const made = await runLocal(['new-session', '-d', '-s', name, '-c', cwd, ...sessionEnv(), '-x', String(toInt(o.cols, 100, 20, 2000)),
+      '-y', String(toInt(o.rows, 40, 10, 1000)), ...localCommand('claude', sessionId, true, null, extra)]);
+    if (made.code !== 0) return { ok: false, error: 'tmux new-session: ' + made.stderr };
+    return { ok: true, created: true };
+  };
+  return inTurn(sid, (turns.get(sid) || Promise.resolve()).then(run, run));
+}
+
+// The titles Claude gives its terminal (✳ idle, a spinner while working) for these terminals, with or without a client:
+// { [id]: { running, title } }.
+async function agentStatus(ids) {
+  const out = {};
+  const want = new Map((Array.isArray(ids) ? ids : []).map((id) => [`flow_${sanitize(id)}`, String(id)]).filter(([n]) => n !== 'flow_'));
+  for (const id of want.values()) out[id] = { running: false, title: '' };
+  if (!want.size || !cfg.tmux) return out;
+  const r = await runLocal(['list-panes', '-a', '-F', '#{session_name}\t#{pane_title}']);
+  if (r.code !== 0) {
+    if (noServer(r.stderr)) return out;
+    throw new Error('tmux list-panes: ' + r.stderr);
+  }
+  for (const line of r.stdout.split('\n')) {
+    const tab = line.indexOf('\t'), id = want.get(line.slice(0, tab));
+    if (tab > 0 && id && !out[id].running) out[id] = { running: true, title: line.slice(tab + 1) };
+  }
+  return out;
+}
+
+// What the owner has in a Claude's input box, from its screen with colors (capture-pane -e): draftIn's text, or '' when
+// the box is empty or shows only Claude Code's placeholder (a queued-message hint, an example command, a suggested next
+// prompt), which it draws dim with its first character inverted for the cursor; nothing typed is ever dim. null when
+// no input box shows.
+const stripEsc = (s) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1b[\]P^_][\s\S]*?(?:\x07|\x1b\\)/g, '');
+function placeholderOnly(line) {
+  let dim = false, prompt = false, dimmed = 0, plain = 0;
+  for (let i = 0; i < line.length;) {
+    if (line[i] === '\x1b') {
+      const sgr = /^\x1b\[([0-9;]*)m/.exec(line.slice(i, i + 64));
+      if (sgr) {
+        const ps = sgr[1] === '' ? ['0'] : sgr[1].split(';');
+        for (let k = 0; k < ps.length; k++) {
+          if (ps[k] === '38' || ps[k] === '48') k += ps[k + 1] === '5' ? 2 : ps[k + 1] === '2' ? 4 : 0;
+          else if (ps[k] === '0' || ps[k] === '22') dim = false;
+          else if (ps[k] === '2') dim = true;
+        }
+        i += sgr[0].length;
+        continue;
+      }
+      const other = /^\x1b\[[0-9;?]*[ -/]*[@-~]/.exec(line.slice(i, i + 64));
+      i += other ? other[0].length : 1;
+      continue;
+    }
+    const ch = String.fromCodePoint(line.codePointAt(i));
+    i += ch.length;
+    if (!prompt) { if (ch === '❯' || ch === '!') prompt = true; continue; }
+    if (/[\s\u00a0]/.test(ch)) continue;
+    if (dim) dimmed++;
+    else plain++;
+  }
+  return dimmed > 0 && plain <= 1;
+}
+// prompt: only a box at Claude's own prompt (❯), not in shell mode (!)
+function boxDraft(escaped, cols, prompt) {
+  const esc = escaped.split('\n'), plain = esc.map(stripEsc), rules = [];
+  plain.forEach((l, i) => { if (isRule(l, cols)) rules.push(i); });
+  if (rules.length < 2) return null;
+  const a = rules[rules.length - 2] + 1, box = plain.slice(a, rules[rules.length - 1]);
+  if (!box.length || !(prompt ? /^❯(?:[ \u00a0]|$)/ : /^[❯!](?:[ \u00a0]|$)/).test(box[0])) return null;
+  return box.length === 1 && placeholderOnly(esc[a]) ? '' : draftIn(box);
+}
+const screenOf = async (t) => {
+  const r = await runLocal(['display-message', '-p', '-t', t, '#{pane_width}', ';', 'capture-pane', '-p', '-e', '-t', t]);
+  if (r.code !== 0) return null;
+  const at = r.stdout.indexOf('\n'), escaped = r.stdout.slice(at + 1);
+  return { cols: Number(r.stdout.slice(0, at)), escaped, plain: stripEsc(escaped) };
+};
+
+// Stops what the workspace agent's Claude is doing (Esc), as the panel's stop button asks, and leaves its box empty:
+// an Esc before any reply puts the owner's words back in Claude's own box, which would refuse every later ask, so they
+// are taken out and given back as restored. { ok, restored? } or { ok: false, error, restored? }.
+async function agentStop(id) {
+  const sid = sanitize(id), name = 'flow_' + sid, t = `=${name}:`;
+  if (!sid) return { ok: false, error: 'terminal id is empty' };
+  if (!(await hasSession(name))) return { ok: false, error: 'its claude is not running' };
+  const esc = await runLocal(['send-keys', '-t', t, 'Escape']);
+  if (esc.code !== 0) return { ok: false, error: 'tmux send-keys: ' + esc.stderr };
+  const look = async () => {
+    const sc = await screenOf(t);
+    return sc && { working: WORKING.test(sc.plain), draft: boxDraft(sc.escaped, sc.cols) || '' };
+  };
+  let now = await look();
+  for (const until = Date.now() + STOP_IDLE_MS; now && now.working && Date.now() < until; now = await look()) await pause(BOX_POLL_MS);
+  if (!now) return { ok: false, error: 'its session ended' };
+  if (now.working) return { ok: false, error: `its claude was still working ${STOP_IDLE_MS / 1000} s after Esc` };
+  await pause(300);
+  now = await look();
+  const restored = now && now.draft;
+  if (!restored) return { ok: true };
+  for (let round = 0; round < 2 && now && now.draft; round++) {
+    await runLocal(['send-keys', '-t', t, 'C-e']);
+    await runLocal(['send-keys', '-t', t, '-N', String(Array.from(now.draft).length + 8), 'BSpace']);
+    await pause(300);
+    now = await look();
+  }
+  return now && !now.draft ? { ok: true, restored } : { ok: false, error: 'could not empty its box', restored };
+}
+
+// The conversation and turn a short flow://turn link names (src/space/prompt.md: the first characters of each id, so
+// the link fits the agent's narrow panel): { sessionId, uuid } with uuid null when no turn of it matches, or null when
+// no conversation, or more than one, starts that way.
+async function agentTurn(sessionPrefix, uuidPrefix) {
+  const sp = String(sessionPrefix || '').toLowerCase(), up = String(uuidPrefix || '').toLowerCase();
+  if (!/^[0-9a-f-]{6,36}$/.test(sp) || (up && !/^[0-9a-f-]{6,36}$/.test(up))) return null;
+  const root = path.join(claudeDir(), 'projects'), ids = new Map();
+  for (const d of await fs.promises.readdir(root).catch((e) => { if (e.code === 'ENOENT') return []; throw e; })) {
+    let files;
+    try {
+      files = await fs.promises.readdir(path.join(root, d));
+    } catch (e) {
+      if (e.code === 'ENOTDIR' || e.code === 'ENOENT') continue;
+      throw e;
+    }
+    for (const f of files) if (f.startsWith(sp) && f.endsWith('.jsonl') && UUID_RE.test(f.slice(0, -6))) ids.set(f.slice(0, -6), path.join(root, d, f));
+  }
+  if (ids.size !== 1) return null;
+  const [[sessionId, file]] = [...ids];
+  if (!up) return { sessionId, uuid: null };
+  const m = new RegExp(`"uuid":"(${up.replace(/-/g, '\\-')}[0-9a-f-]*)"`).exec(await fs.promises.readFile(file, 'utf8'));
+  return { sessionId, uuid: m && UUID_RE.test(m[1]) ? m[1] : null };
+}
+
+// The owner's words for the workspace agent (the right panel's box, ⌘K), typed into its terminal and sent once its Claude
+// shows its input box (a turn on its way takes them next); never over text already in that box. More than one line
+// goes as one bracketed paste.
+const AGENT_BOX_MS = 45000;   // a cold start: Claude boots and connects to Flow's MCP server
+const AGENT_ENTERS = 4, AGENT_ENTER_MS = 1500, STOP_IDLE_MS = 10000;
+async function agentType(id, text) {
+  const sid = sanitize(id), name = 'flow_' + sid, t = `=${name}:`;
+  if (!sid) return { ok: false, error: 'terminal id is empty' };
+  if (!(await hasSession(name))) return { ok: false, error: 'its claude is not running' };
+  const until = Date.now() + AGENT_BOX_MS;
+  for (;;) {
+    const sc = await screenOf(t);
+    if (!sc) return { ok: false, error: 'its session ended' };
+    const draft = boxDraft(sc.escaped, sc.cols, true);
+    if (draft != null) {
+      if (draft) return { ok: false, error: 'its terminal has unsent text in its box' };
+      break;
+    }
+    if (Date.now() >= until) return { ok: false, error: `its claude showed no input box within ${AGENT_BOX_MS / 1000} s` };
+    await pause(BOX_POLL_MS);
+  }
+  const words = String(text).replace(/\r\n?/g, '\n');
+  try {
+    await typeDraft(name, words.includes('\n') ? `\x1b[200~${words}\x1b[201~` : words);
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+  // Claude Code reads a fast burst of keys as a paste, and an Enter inside the burst joins it, so the Enter waits until
+  // the box shows the words (or Claude's paste marker for them), and is pressed again while they stay in the box
+  const draftNow = async () => {
+    const sc = await screenOf(t);
+    return sc ? boxDraft(sc.escaped, sc.cols) : null;
+  };
+  const flat = (s) => s.replace(/\s+/g, ' ').trim();
+  const tail = flat(words).slice(-24);
+  const typed = (d) => !!d && (flat(d).endsWith(tail) || /\[Pasted text #\d+/.test(d));
+  for (const until = Date.now() + 3000; Date.now() < until && !typed(await draftNow());) await pause(100);
+  // taken (or queued behind the turn it is on) once its box is empty again, or gone from the screen; Enter is pressed
+  // again only while the words are still there, so it can never answer a question Claude asks meanwhile
+  for (let tries = 0; tries < AGENT_ENTERS; tries++) {
+    const sent = await runLocal(['send-keys', '-t', t, 'Enter']);
+    if (sent.code !== 0) return { ok: false, error: 'tmux send-keys: ' + sent.stderr };
+    let d;
+    for (const until = Date.now() + AGENT_ENTER_MS; Date.now() < until;) {
+      await pause(BOX_POLL_MS);
+      d = await draftNow();
+      if (d === '' || d === null) return { ok: true };
+    }
+    if (!typed(d)) return { ok: false, error: `its box holds something else now: ${JSON.stringify(d.slice(0, 80))}` };
+  }
+  return { ok: false, error: `its claude did not take the words: they are still in its box after ${AGENT_ENTERS} presses of Enter` };
+}
+
+async function typeDraft(name, draft, run = runLocal) {
+  const chars = Array.from(draft);
+  for (let i = 0; i < chars.length; i += DRAFT_PIECE) {
+    // an argument ending in ; ends tmux's command; \; is a literal one
+    const piece = chars.slice(i, i + DRAFT_PIECE).join('').replace(/;$/, '\\;');
+    const r = await run(['send-keys', '-t', `=${name}:`, '-l', '--', piece]);
+    if (r.code !== 0) throw new Error('tmux send-keys: ' + r.stderr);
+    await pause(30);
+  }
+}
+
+// Starts a hibernated window's Claude as openNow would start it (Flow's socket, conf and environment, never a second
+// claude on its conversation), from its record: its folder, its launcher, and its draft typed back once the input box
+// shows. With no record (lost, or from before batch 29) it is a plain resume of opts.sessionId in opts.cwd. The record
+// goes once that is done; on failure it stays: { ok } or { ok: false, error }.
+async function wakeNow(id, opts, ended) {
+  const sid = sanitize(id);
+  const fail = (error, more) => ({ ok: false, error, ...more });
+  if (!sid) return fail('terminal id is empty');
+  if (!cfg.tmux) return fail('tmux was not found (looked for /opt/homebrew/bin/tmux and on PATH)');
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const record = readRecord(sid), name = 'flow_' + sid;
+  if (await hasSession(name)) {
+    // running already (started from a window with an older view): nothing starts, and no draft is typed into it
+    if (record) dropRecord(sid);
+    cfg.notify('term:woke', String(id));
+    return { ok: true };
+  }
+  const sessionId = String((record ? record.sessionId : o.sessionId) || '').toLowerCase();
+  if (!UUID_RE.test(sessionId)) return fail('it has no conversation to wake');
+  const forkFrom = UUID_RE.test(String(o.forkFrom || '')) ? String(o.forkFrom).toLowerCase() : null;
+  let cwd = record && typeof record.cwd === 'string' && record.cwd ? record.cwd : o.cwd ? expandHome(String(o.cwd)) : HOME;
+  if (!path.isAbsolute(cwd)) cwd = path.resolve(HOME, cwd);
+  cwd = await conversationFolder(id, startedFrom(sessionId, true, forkFrom), cwd);
+  if (!isDir(cwd)) cwd = HOME;
+  let extra;
+  try {
+    extra = await agentExtra(sid, (record && record.space) || o.space);
+  } catch (e) {
+    return fail(`could not start the workspace agent: ${e.message}`);
+  }
+  const line = wakeLine(record, sessionId, forkFrom, extra);
+  if (line.error) return fail(line.error);
+  try {
+    const holder = await holdersOf(sid, sessionId, ended, () => (line.file ? capabilities(line.file).then((c) => !!c.liveElsewhere) : false));
+    await untilEnded([sessionId, forkFrom].filter(Boolean), ended);
+    heldAtStart(id, sessionId, holder);
+  } catch (e) {
+    if (e.held) watchHeld(id, sessionId);
+    return fail(e.message, { ...(e.retry ? { retry: true } : {}), ...(e.held ? { held: e.held } : {}) });
+  }
+  if (ended()) return fail(ENDED_FIRST);
+  const cols = toInt(o.cols || (record && record.cols), 80, 2, 2000);
+  const rows = toInt(o.rows || (record && record.rows), 24, 1, 1000);
+  const made = await runLocal(['new-session', '-d', '-P', '-F', '#{pane_pid}', '-s', name, '-c', cwd, ...sessionEnv(),
+    '-x', String(cols), '-y', String(rows), '/bin/zsh', '-ilc', line.line + '; exec /bin/zsh -il']);
+  if (made.code !== 0) return fail('tmux new-session: ' + made.stderr);
+  // With no client of its own the session takes the size of whichever client was active last (window-size latest),
+  // which can be a window a few rows tall where Claude cannot draw its input box: it keeps its own size until the wake
+  // is done, and then follows its clients again.
+  const pinned = await runLocal(['resize-window', '-t', `=${name}:`, '-x', String(cols), '-y', String(rows)]);
+  if (pinned.code !== 0) console.error(`[flow] waking ${id}: could not keep its size while its Claude starts: ${pinned.stderr}`);
+  const unpin = async () => {
+    const r = await runLocal(['set-option', '-w', '-u', '-t', `=${name}:`, 'window-size']);
+    if (r.code !== 0 && !noServer(r.stderr) && !noTarget(r.stderr)) console.error(`[flow] waking ${id}: could not let its size follow its clients again: ${r.stderr}`);
+  };
+  const up = await untilInputBox(name, Number(made.stdout.trim()), ended);
+  if (up.error) {
+    await endSession(sid, null).catch((e) => console.error(`[flow] waking ${id}: could not end the session that did not wake: ${e.message}`));
+    return fail(up.error);
+  }
+  const draft = record && typeof record.draft === 'string' ? record.draft : '';
+  // a Claude that kept its draft has put it back by itself (typing it too would double it); if the box shows something
+  // else, a draft of plain text is typed into an empty box, and anything else is said in the log, in full
+  let typeIt = !!draft;
+  if (draft && up.ok && record.draftKept) {
+    let shown = '';
+    for (let i = 0; i < 10; i++) {
+      const plain = await runLocal(['capture-pane', '-p', '-t', `=${name}:`]);
+      shown = plain.code === 0 ? draftIn(inputBox(plain.stdout, cols)) : '';
+      if (sameDraft(shown, draft)) break;
+      await pause(300);
+    }
+    typeIt = !sameDraft(shown, draft) && !shown && !/\[(?:Image|Pasted text) #\d+/.test(draft);
+    if (!sameDraft(shown, draft) && !typeIt) console.error(`[flow] waking ${id}: its Claude was to put its draft back but its box shows ${JSON.stringify(shown)}; the draft was ${JSON.stringify(draft)}`);
+  }
+  // its Claude is up whatever happens to the draft, so a draft that cannot be typed is said in the log, in full
+  if (typeIt && !up.ok) console.error(`[flow] waking ${id}: its input box did not show within ${BOX_MS / 1000} s, so its draft was not typed back: ${JSON.stringify(draft)}`);
+  else if (typeIt) {
+    try {
+      await typeDraft(name, draft);
+    } catch (e) {
+      console.error(`[flow] waking ${id}: could not type its draft back (${e.message}): ${JSON.stringify(draft)}`);
+    }
+  }
+  await unpin();
+  if (record) dropRecord(sid);
+  cfg.notify('term:woke', String(id));
+  return { ok: true };
+}
+
+function wake(id, opts) {
+  const sid = sanitize(id);
+  const at = ends.get(sid) || 0;
+  const ended = () => (ends.get(sid) || 0) !== at;
+  const run = () => queued(wakes, () => tidied.then(() => cfg.ready).then(() => wakeNow(String(id), opts, ended)).catch((e) => {
+    console.error(`[flow] could not wake ${id}: ${e.message}`);
+    return { ok: false, error: e.message };
+  }));
+  return inTurn(sid, (turns.get(sid) || Promise.resolve()).then(run, run));
+}
+
+// The saved screen of a hibernated window ({ screen, cols, rows, at, draft }), or null when it has no record.
+async function slept(id) {
+  await tidied;
+  const r = readRecord(sanitize(id));
+  // a window shown asleep is watched as an open one is: framed while another claude holds the conversation it wakes on
+  if (r) watchHeld(id, r.sessionId);
+  return r ? { screen: String(r.screen || ''), cols: Number(r.cols) || 0, rows: Number(r.rows) || 0, at: Number(r.at) || 0, draft: String(r.draft || '') } : null;
+}
+
+// An ended hibernated window's record, once its end can no longer be undone.
+async function forget(id) {
+  await tidied;
+  const sid = sanitize(id);
+  if (sid) dropRecord(sid);
+}
+
+// At start (main, before any window): a record whose window the state no longer has goes (an end past its undo, a
+// workspace closed for good; the one kept for its undo keeps its windows'), and so does one whose window runs again (a
+// hibernation the state never heard of). known: window id -> whether the state has it hibernated.
+function tidyRecords(known) {
+  const ids = new Map([...known].map(([id, asleep]) => [sanitize(id), !!asleep]));
+  tidied = (async () => {
+    const dir = sleepDir();
+    if (!dir) return;
+    let names;
+    try {
+      names = fs.readdirSync(dir);
+    } catch (e) {
+      if (e.code === 'ENOENT') return;
+      throw e;
+    }
+    await cfg.ready;
+    for (const name of names) {
+      const file = path.join(dir, name);
+      if (name.endsWith('.tmp')) {
+        fs.unlinkSync(file);
+        continue;
+      }
+      const m = /^(.+)\.json$/.exec(name);
+      if (!m) continue;
+      const why = !ids.has(m[1]) ? 'its window is gone' : !ids.get(m[1]) && cfg.tmux && await hasSession('flow_' + m[1]) ? 'its window runs again' : '';
+      if (!why) continue;
+      fs.unlinkSync(file);
+      console.log(`[flow] removed the hibernation record ${name}: ${why}`);
+    }
+  })().catch((e) => console.error(`[flow] could not tidy the hibernation records: ${e.message}`));
+  return tidied;
+}
+
+module.exports = {
+  liveSessions, titles,
+  hibernate, wake, slept, forget, tidyRecords,
+  init, open, write, resize, detach, detachAll, shutdown,
+  kill, restoreAttach, exists, list, panes, find, breakPane, joinPane, teammate, sshExec, sshSpawn, sshRetry, resumeCommand, holds,
+  capabilities, held, branch, front, screen, typeInto,
+  isEnding: (pid) => ending.has(pid),
+  ready: () => cfg.ready,
+  pending: () => running.size > 0,
+  info: () => ({ socket: cfg.socket, tmux: cfg.tmux, claude: cfg.env ? resolveClaude() : null, conf: CONF }),
+  agentType, startAgent, agentStatus, agentTurn, agentStop,
+};
+
