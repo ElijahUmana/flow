@@ -1,0 +1,5 @@
+Ask's reranker: cross-encoder/ms-marco-TinyBERT-L2-v2 (Apache License 2.0, https://www.apache.org/licenses/LICENSE-2.0),
+https://huggingface.co/cross-encoder/ms-marco-TinyBERT-L2-v2, base model nreimers/BERT-Tiny_L-2_H-128_A-2.
+ONNX export with int8 weights from https://huggingface.co/Xenova/ms-marco-TinyBERT-L-2-v2 at b76bb5e1fefd66aa36cd108622d768e86c015ff1.
+sha256 onnx/model_quantized.onnx 026c2ec3257cd351696e45bbd6040bb83cf818ba89059b4344bd6350138b62ce
+sha256 tokenizer.json            d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66
