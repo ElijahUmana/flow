@@ -128,3 +128,133 @@
       if (T.w.type === 'team') adopt(T.ws, T.w, list);
       /* A window on the VM's own tmux server (an attach window, or a pane taken out of one) gets no titles from it: a
          team takes its lead's pane title, any other window its active pane's. Sessions Flow makes on the VM run on
+         Flow's socket there, whose conf passes titles on. */
+      if (T.w.attach || T.w.pollTitle) {
+        const p = T.w.type === 'team' ? leadPane(list) : list.find((x) => x.active) || list[0];
+        /* the same rule as a terminal's own title: the CLI's name or a prompt line names nothing (term.js nameFrom) */
+        if (p.title && window.FlowTerm.nameFrom(p.title)) onTermTitle(id, p.title);
+      }
+    }, (err) => {
+      if (!paneErr.has(id)) { paneErr.add(id); console.warn(`could not list the panes of ${id}`, err); }
+    }).finally(() => busy.delete(id));
+  }
+
+  /* ---------- teammates get windows of their own ---------- */
+  /* Claude Code splits the pane first and starts the teammate in it a moment later, so a pane that is not a teammate
+     yet is checked again once its command changes. */
+  function adopt(ws, team, list) {
+    if (isBlocked(ws)) return;
+    /* An attach window shows a session Flow did not make (the VM's ccm): its layout stays as its owner keeps it, for
+       every other client too. Only a pane the owner drags out leaves it. */
+    if (list.length < 2 || team.attach) return;
+    if (typeof window.flow.term.teammate !== 'function') {
+      if (!warnedMate) { warnedMate = true; console.error('flow.term.teammate is missing (preload), so teammates stay as panes of their team'); }
+      return;
+    }
+    const lead = leadPane(list);
+    list.forEach((p) => {
+      const key = `${team.id} ${p.paneId}`;
+      if (p.paneId === lead.paneId || busy.has(key) || notMate.get(key) === p.command) return;
+      busy.add(key);
+      const move = window.flow.term.teammate(team.id, p.paneId, remoteOpts(team)).then((mate) => {
+        slow.delete(key);
+        const L = locate(team.id);
+        if (!L || isClosing(L.ws)) return null;
+        if (!mate) { notMate.set(key, p.command); return null; }
+        return breakOut(L.ws, L.w, p, null, null, mate);
+      }).catch((err) => failed(key, err, `could not check pane ${p.paneId} of ${team.id} for a teammate`))
+        .finally(() => busy.delete(key));
+      trackMutation(ws, move);
+    });
+  }
+  /* Moves one pane of a team into a window of its own: a teammate (mate set) goes beside the team in its space, a pane
+     dragged out goes where it was dropped. */
+  async function breakOut(ws, team, pane, cx, cy, mate) {
+    const nid = newId('w');
+    const name = mate ? mate.name : paneName(pane);
+    const p = cx == null ? null : toSpace(ws, cx, cy);
+    let res;
+    try {
+      res = await window.flow.term.breakPane(team.id, pane.paneId, nid);
+    } catch (err) {
+      res = { ok: false, error: err && err.message };
+    }
+    if (!res || !res.ok) {
+      const why = (res && res.error) || 'no reason given';
+      if (cx != null) toast(`could not take ${name} out: ${why}`, 5000);
+      else console.error(`could not move teammate ${name} of ${termTitle(team)} to its own window: ${why}`);
+      return null;
+    }
+    /* nav zooms and pans each space, so the drop point was captured in the space's own % before the async pane move. */
+    const at = p ? { w: 30, h: 38, x: p.x - 10, y: p.y - 4 } : mateSpot(ws, team);
+    const w = addWindow(ws, {
+      id: nid, type: 'term', title: name, where: team.host ? team.where : 'this Mac', host: team.host || undefined, note: '',
+      cmd: 'claude', cwd: team.host ? pane.cwd : tilde(pane.cwd) || ws.folder,
+      ...(team.attach || team.pollTitle ? { pollTitle: true } : {}),
+      ...(mate ? { sessionId: mate.sessionId || undefined, mate: { name: mate.name, team: mate.team, color: mate.color || '', lead: team.id, paneId: pane.paneId } } : {}),
+      ...at,
+    }, null);
+    if (p) keepSpaceOrigin(ws);
+    if (w.mate && !w.sessionId) settle(w.id, SETTLE_TRIES);
+    pollPanes(team.id);
+    renderSidebar();
+    return w;
+  }
+  /* Beside the team, then beside the teammate placed last, in the team's space. */
+  function mateSpot(ws, team) {
+    const mates = ws.windows.filter((o) => (o.mate && o.mate.lead === team.id) || o.group === team.id);
+    return besideSpot(ws, mates.length ? mates[mates.length - 1] : team);
+  }
+  /* A teammate writes its transcript once it has handled its first message, so its session id can come a little after
+     its window. Right after the move it is looked up a few times, on screen or not, so the window can resume its own
+     conversation after a restart; later only while on screen. */
+  function settle(id, tries) {
+    setTimeout(() => {
+      const L = locate(id);
+      if (!L || L.w.sessionId || !L.w.mate) return;
+      lookup(L.w).then((found) => { if (!found && tries > 1) settle(id, tries - 1); });
+    }, SETTLE_MS);
+  }
+  function findSession(w) {
+    if (!busy.has(w.id + ' sid')) lookup(w);
+  }
+  function lookup(w) {
+    if (typeof window.flow.term.teammate !== 'function') return Promise.resolve(false);
+    const L = locate(w.id);
+    if (!L || isBlocked(L.ws)) return Promise.resolve(false);
+    const key = w.id + ' sid';
+    busy.add(key);
+    const found = window.flow.term.teammate(w.id, w.mate.paneId, remoteOpts(w)).then((mate) => {
+      slow.delete(key);
+      const now = locate(w.id);
+      if (!now || isClosing(now.ws)) return false;
+      if (!mate || !mate.sessionId) return false;
+      if (!w.sessionId) { w.sessionId = mate.sessionId; save(); }
+      return true;
+    }, (err) => {
+      failed(key, err, `could not find the session of teammate ${termTitle(w)}`);
+      return false;
+    }).finally(() => busy.delete(key));
+    return trackMutation(L.ws, found);
+  }
+
+  /* ---------- hooks app.js calls ---------- */
+  /* A teammate window whose own session had to be started again (after a Mac restart, or reopened after its lead ended)
+     has lost its team link: it resumes its own conversation and says the link ended. */
+  function onOpened(id, res) {
+    const L = locate(id);
+    if (!L || isClosing(L.ws) || !res || !res.ok) return;
+    if (L.w.mate && res.created && !L.w.mate.unlinked) {
+      L.w.mate.unlinked = true;
+      if (!L.w.sessionId) L.w.title = '';
+      renderTitle(L.ws, L.w);
+      scheduleSidebar();
+      save();
+    }
+    if (L.w.type === 'team') pollPanes(id);
+  }
+  /* A lead that ends takes its teammates with it (Claude Code kills their panes): their windows go to the closed list,
+     where each one opens again with its own conversation. */
+  function onExit(id) {
+    const L = locate(id);
+    if (!L || isClosing(L.ws) || !L.w.mate || !L.ws.windows.includes(L.w)) return;
