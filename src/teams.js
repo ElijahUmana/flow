@@ -258,3 +258,131 @@
   function onExit(id) {
     const L = locate(id);
     if (!L || isClosing(L.ws) || !L.w.mate || !L.ws.windows.includes(L.w)) return;
+    const { ws, w } = L;
+    removeWindow(ws, w);
+    w.max = null;
+    ws.closed.push(w);
+    renderSidebar();
+    save();
+  }
+  const teamAt = (ws, x, y, except) => ws.windows.find((o) => o.type === 'team' && o !== except && elOf(o) && rectHas(elOf(o).getBoundingClientRect(), x, y));
+  /* A terminal dropped on a team keeps its own window and record and moves beside the team, grouped with it. It does
+     not become a teammate: only the lead's own spawn makes one, and Flow never types into an agent. */
+  function dropOnTeam(ws, w, team) {
+    if (isBlocked(ws)) return;
+    w.group = team.id;
+    w.max = null;
+    Object.assign(w, dropSpot(ws, team, w));
+    apply(w, w);
+    sizeCanvas(ws);
+    focusWin(ws, w);
+    renderSidebar();
+    save();
+  }
+  /* The nearest free place around the team (right, below, left) at the window's own size, then below it at the height
+     left above nav's layout bottom, else after the team's last member in its row. */
+  function dropSpot(ws, team, w) {
+    const g = geo(team), floor = bottom(), gap = 1.2;
+    const others = ws.windows.filter((o) => o !== w);
+    const free = (x, y, ww, hh) => !others.some((o) => {
+      const q = geo(o);
+      return x < q.x + q.w + gap && q.x < x + ww + gap && y < q.y + q.h + gap && q.y < y + hh + gap;
+    });
+    const W = w.w, H = Math.min(w.h, floor - FlowNav.TOP);
+    for (const t of [{ x: g.x + g.w + 1.3, y: g.y }, { x: g.x, y: g.y + g.h + 1.3 }, { x: g.x - W - 1.3, y: g.y }]) {
+      if (t.x >= 0 && t.y >= FlowNav.TOP && t.y + H <= floor && free(t.x, t.y, W, H)) return { x: t.x, y: t.y, w: W, h: H };
+    }
+    const under = { x: g.x, y: g.y + g.h + 1.3, w: W, h: floor - (g.y + g.h + 1.3) };
+    if (under.h >= 18 && free(under.x, under.y, under.w, under.h)) return under;
+    const row = others.filter((o) => (o.mate && o.mate.lead === team.id) || o.group === team.id).map(geo);
+    let x = Math.max(g.x + g.w, ...row.map((q) => q.x + q.w)) + 1.3;
+    const y = clamp(g.y, FlowNav.TOP, floor - H);
+    for (let i = 0; i < 400 && !free(x, y, W, H); i++) x += 1.3;
+    return { x, y, w: W, h: H };
+  }
+  /* A pane's handle dragged out of its team window and dropped outside it. */
+  function startPaneDrag(teamId, pane, e) {
+    const L = locate(teamId);
+    if (!L || !pane || document.body.classList.contains('busy') || isBlocked(L.ws)) return;
+    const { ws, w: team } = L;
+    const list = PANES.get(teamId) || [];
+    const lead = list.length ? leadPane(list) : null;
+    if ((lead && lead.paneId === pane.paneId) || (!lead && pane.index === 0)) { toast('the lead stays with its team.'); return; }
+    if (e && e.preventDefault) e.preventDefault();
+    bringFront(ws, team);
+    const ghost = document.createElement('div');
+    ghost.className = 'ghost';
+    ghost.textContent = `${paneName(pane)}: drop it outside the team`;
+    document.body.appendChild(ghost);
+    const target = e.target, pointerId = e.pointerId;
+    let lx = e.clientX, ly = e.clientY, finished = false;
+    const place = (ev) => {
+      if (ev.pointerId !== pointerId) return;
+      lx = ev.clientX;
+      ly = ev.clientY;
+      ghost.style.left = ev.clientX + 12 + 'px';
+      ghost.style.top = ev.clientY + 10 + 'px';
+      edgePan(ws, ev.clientX, ev.clientY, () => { ghost.style.left = lx + 12 + 'px'; ghost.style.top = ly + 10 + 'px'; });
+    };
+    place(e);
+    setDragging(true);
+    if (e.isTrusted && target && target.setPointerCapture) target.setPointerCapture(pointerId);
+    const finish = (commit, ev) => {
+      if (finished) return;
+      finished = true;
+      edgePan(ws, null);
+      window.removeEventListener('pointermove', place, true);
+      window.removeEventListener('pointerup', up, true);
+      window.removeEventListener('pointercancel', cancel, true);
+      window.removeEventListener('blur', blur);
+      if (target && target.removeEventListener) target.removeEventListener('lostpointercapture', cancel);
+      if (target && target.hasPointerCapture && target.hasPointerCapture(pointerId)) target.releasePointerCapture(pointerId);
+      ghost.remove();
+      setDragging(false);
+      if (!commit || !ev || isBlocked(ws)) return;
+      const tel = elOf(team);
+      if (tel && !rectHas(tel.getBoundingClientRect(), ev.clientX, ev.clientY)) trackMutation(ws, breakOut(ws, team, pane, ev.clientX, ev.clientY, null));
+    };
+    const up = (ev) => { if (ev.pointerId === pointerId) finish(true, ev); };
+    const cancel = (ev) => { if (ev.pointerId === pointerId) finish(false); };
+    const blur = () => finish(false);
+    window.addEventListener('pointermove', place, true);
+    window.addEventListener('pointerup', up, true);
+    window.addEventListener('pointercancel', cancel, true);
+    window.addEventListener('blur', blur);
+    if (target && target.addEventListener) target.addEventListener('lostpointercapture', cancel);
+  }
+
+  /* While a workspace leaves for the trash (src/trash.js) no teammate window is added to it or taken from it: changes on
+     their way settle first, and new ones wait for endClose. */
+  async function beginClose(ws) {
+    if (!ws || locking.has(ws.id) || closing.has(ws.id)) return false;
+    locking.add(ws.id);
+    try {
+      for (;;) {
+        const pending = [...(mutations.get(ws.id) || [])];
+        if (!pending.length) break;
+        await Promise.allSettled(pending);
+      }
+      closing.add(ws.id);
+      return true;
+    } finally {
+      locking.delete(ws.id);
+    }
+  }
+  function endClose(ws) {
+    if (ws) { locking.delete(ws.id); closing.delete(ws.id); }
+  }
+
+  function mount(app) {
+    A = app;
+    ({ locate, save, toast, addWindow, removeWindow, apply, sizeCanvas, focusWin, bringFront, besideSpot, toSpace, bottom } = app);
+    ({ geo, elOf, termTitle, splitTitle, renderTitle, onTermTitle, scheduleSidebar, renderSidebar, remoteOpts, newId } = app);
+    ({ tilde, setDragging, edgePan, keepSpaceOrigin, rectHas, WIN } = app);
+    ({ viewport } = app.els);
+    setInterval(poll, POLL_MS);
+  }
+
+  window.FlowTeams = { mount, onOpened, onExit, teamAt, dropOnTeam, startPaneDrag, members, paneName, label, pollPanes, runsOn, runsOnMenu, beginClose, endClose };
+})();
+
