@@ -385,4 +385,3 @@
 
   window.FlowTeams = { mount, onOpened, onExit, teamAt, dropOnTeam, startPaneDrag, members, paneName, label, pollPanes, runsOn, runsOnMenu, beginClose, endClose };
 })();
-
