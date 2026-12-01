@@ -1526,4 +1526,3 @@
     undo: (el) => history(el, true), redo: (el) => history(el, false),
   };
 })();
-
