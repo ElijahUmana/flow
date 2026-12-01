@@ -508,3 +508,513 @@
         if (!disposed && ed.contentEditable !== 'false') caretAt(Math.max(0, Math.min(n, valueOf(ed).length)));
       },
       /* Line n (1-based; past the end, the last): the caret at its start, scrolled into view and lit for 2 s. The light
+         is drawn over the text, never in it, so it is no edit. false when the note has no such line. */
+      lightLine(n) {
+        if (disposed) return false;
+        const all = lines(valueOf(ed));
+        const ln = all[Math.max(0, Math.min(all.length, Math.round(Number(n) || 1)) - 1)];
+        if (!ln) return false;
+        if (ed.contentEditable !== 'false') caretAt(ln.start);
+        /* an empty line has no text to measure: the caret's place stands for it */
+        const span = () => {
+          const rects = [...rangeOf(ed, ln.start, ln.end).getClientRects()].filter((r) => r.height > 0);
+          if (!rects.length) rects.push(rangeOf(ed, ln.start, ln.start).getBoundingClientRect());
+          return { top: Math.min(...rects.map((r) => r.top)), bottom: Math.max(...rects.map((r) => r.bottom)) };
+        };
+        const box = wrap.getBoundingClientRect();
+        let at = span();
+        if (at.bottom > box.bottom || at.top < box.top) {
+          wrap.scrollTop += at.top - box.top - box.height / 3;
+          at = span();
+        }
+        wrap.querySelectorAll('.fnote-lit').forEach((x) => x.remove());
+        const lit = document.createElement('div');
+        lit.className = 'fnote-lit';
+        lit.style.top = `${at.top - box.top + wrap.scrollTop}px`;
+        lit.style.height = `${Math.max(at.bottom - at.top, 16)}px`;
+        wrap.appendChild(lit);
+        setTimeout(() => lit.remove(), 2100);
+        return true;
+      },
+      /* false: nothing can be written in it now, so it takes no caret and shows no placeholder. */
+      writable(on) {
+        if (!disposed) setWritable(!!on);
+      },
+      /* Edit > Undo and Redo, as Flow's own menu actions: a step of this note's history. */
+      undo() {
+        if (!disposed) step('historyUndo');
+      },
+      redo() {
+        if (!disposed) step('historyRedo');
+      },
+      repaint: paint,
+      setVisible(v) {
+        visible = v === true;
+        for (const x of X.values()) if (x.live) x.live.setVisible(visible);
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        ro.disconnect();
+        listeners.forEach(([t, type, f]) => t.removeEventListener(type, f));
+        for (const url of [...X.keys()]) unplace(url);
+        unpaint();
+        wrap.remove();
+      },
+    };
+  }
+
+  window.FlowNote = { mount };
+})();
+
+/* FlowNotes: the notes in the app. app.js mounts it once with hooks into its model and calls it for the parts of a
+   window that are notes: the ✎ side panel of an agent, a team or a page, and a note window's title and body.
+   A web page is a thing of its own: one record per page for the whole app, keyed by its address (key below), holds
+   what was written about it. Open the page again, anywhere, and its note is there. A "> sentence" line in it is an
+   annotation: the page highlights that sentence and shows the lines under it. */
+(() => {
+  'use strict';
+
+  let H = null;
+  let PAGES = {};
+  const ED = new Map();
+  const PANE = new Map();
+  const LIT = new Map();
+  const FOUND = new Map();   // page window id -> the quoted sentences its page has (page.js setMarks reports them)
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const host = (key, ph, cls) => `<div class="nhost" data-key="${esc(key)}" data-ph="${esc(ph)}"${cls ? ` data-cls="${esc(cls)}"` : ''}></div>`;
+  const titleField = (cls, key, ph) => `<div class="${cls} ned" contenteditable="plaintext-only" spellcheck="false" data-key="${esc(key)}" data-ph="${esc(ph)}"></div>`;
+  const oneLine = (s) => String(s || '').replace(/\s+/g, ' ');
+  const QUOTE = '> ';
+  /* A note's name, one for its row, ⌘K and its window's title: the title the owner gave it, else its first line (without
+     a todo box or quote mark), else "new note". A blank title is no title. A title from before the owner could leave it
+     unset counts as given unless it is the default. */
+  const NEW_NOTE = 'new note';
+  const titled = (n) => !!n && !!String(n.title || '').trim() && (n.titleSet != null ? !!n.titleSet : n.title !== NEW_NOTE);
+  function noteName(n) {
+    if (titled(n)) return oneLine(n.title).trim();
+    const line = String((n && n.body) || '').split('\n').map((l) => oneLine(l.replace(/^(?:\[[ x]\] |> )/, '')).trim()).find(Boolean);
+    return line || NEW_NOTE;
+  }
+  /* A note window's heading holds only the owner's title, and says "new note" (faintly) only while the whole note is
+     empty. The window may not be in the page yet (it is filled before it is placed). */
+  function heading(ws, w) {
+    const r = H.win(w.id), n = H.noteById(ws, w.noteId);
+    if (!r || !n) return;
+    const ph = !titled(n) && !String(n.body || '').trim() ? NEW_NOTE : '';
+    r.el.querySelectorAll('.ntitle').forEach((ed) => { ed.dataset.ph = ph; });
+  }
+
+  /* ---------- the page: its address (page-key.js) ---------- */
+  const key = window.FlowPageKey.key;
+  const plainUrl = (url) => String(url || '').split('#')[0];
+  /* A record is found by its page's key, or by an address that page redirected from (its `from`). */
+  const ALIAS = new Map();
+  /* A deleted or moved record leaves { gone: true, at } so that windows and the store can tell a deletion from a record
+     they have not seen yet; it counts as no record. */
+  const own = (k) => !!k && Object.prototype.hasOwnProperty.call(PAGES, k) && !!PAGES[k] && !PAGES[k].gone;
+  const keyOf = (k) => (own(k) ? k : ALIAS.has(k) && own(ALIAS.get(k)) ? ALIAS.get(k) : '');
+  const rec = (k) => { const x = keyOf(k); return x ? PAGES[x] : null; };
+  function reindex() {
+    ALIAS.clear();
+    for (const k of Object.keys(PAGES)) if (own(k)) for (const f of PAGES[k].from || []) if (f !== k) ALIAS.set(f, k);
+  }
+  function ensure(url, title) {
+    const k = key(url);
+    if (!k) return null;
+    if (!rec(k)) PAGES[k] = { url: plainUrl(url), title: title || '', about: '', note: '', at: Date.now() };
+    return rec(k);
+  }
+  /* What was written under each quoted sentence of a page's note, up to the next blank line or quote. */
+  function marksOf(note) {
+    const out = [];
+    let cur = null;
+    for (const line of String(note || '').split('\n')) {
+      if (line.startsWith(QUOTE) && line.slice(QUOTE.length).trim()) { cur = { text: line.slice(QUOTE.length).trim(), note: '' }; out.push(cur); continue; }
+      if (!line.trim()) { cur = null; continue; }
+      if (cur) cur.note = cur.note ? `${cur.note}\n${line}` : line;
+    }
+    return out;
+  }
+
+  function split(key) {
+    const k = key.indexOf(':');
+    return { kind: key.slice(0, k), id: key.slice(k + 1) };
+  }
+  /* The address a page window shows now: its tab on screen (none yet for a new tab, which so has no note of a page),
+     else, for a window with no tabs yet, its note's. */
+  function pageUrl(ws, w) {
+    if (Array.isArray(w.tabs) && w.tabs.length) {
+      const t = w.tabs[Number.isInteger(w.tab) ? w.tab : 0];
+      return (t && t.url) || '';
+    }
+    const n = H.noteById(ws, w.noteId);
+    return (n && n.url) || '';
+  }
+  function valueFor(ws, key, w) {
+    const { kind, id } = split(key);
+    if (kind === 'win') { const x = H.findWin(ws, id); return x ? x.note || '' : null; }
+    if (kind === 'page') { const b = PANE.get(id); const r = b && rec(b.key); return r ? r.note : ''; }
+    const n = H.noteById(ws, id);
+    if (!n) return null;
+    if (kind === 'note') return n.body || '';
+    return n.kind === 'page' || titled(n) ? n.title || '' : '';
+  }
+  function setValue(ws, key, v, ed) {
+    const { kind, id } = split(key);
+    if (kind === 'win') {
+      const w = H.findWin(ws, id);
+      if (!w) return false;
+      w.note = v;
+      return true;
+    }
+    if (kind === 'page') {
+      const b = PANE.get(id);
+      const r = b && (rec(b.key) || (v ? ensure(b.url, b.title) : null));
+      if (!r) return false;
+      r.note = v;
+      r.at = Date.now();
+      return true;
+    }
+    const n = H.noteById(ws, id);
+    if (!n) return false;
+    if (kind === 'note') { n.body = v; return true; }
+    n.title = v;
+    n.titleSet = !!v.trim();
+    H.updateNoteTitle(ws, n, ed);
+    return true;
+  }
+  function changed(winId, key, v, ed) {
+    const L = H.locate(winId);
+    if (!L) return;
+    const n = L.w.noteId ? H.noteById(L.ws, L.w.noteId) : null, name = n ? noteName(n) : '';
+    if (!setValue(L.ws, key, v, ed)) return;
+    if (key.startsWith('page:')) { marks(L.ws, L.w); paintOthers(winId); }
+    else if (L.w.type === 'note') heading(L.ws, L.w);
+    const relit = relight(L.ws, L.w);
+    // the sidebar shows a note's name and ✎, and its search finds notes by their text: only those draw it again
+    const q = document.getElementById('q');
+    if (relit || (n && noteName(n) !== name) || (q && q.value.trim())) H.scheduleSidebar();
+    H.save();
+  }
+
+  /* ---------- markup: the ✎ panel, and a note window's body ---------- */
+  // the divider sits just before the pane, on its edge (the pane clips what lies outside it)
+  const GRIP = '<div class="npane-grip"></div>';
+  function paneHTML(w) {
+    if (w.type === 'term') return `${GRIP}<div class="anote npane">${host(`win:${w.id}`, '')}</div>`;
+    if (w.type === 'team') return `${GRIP}<div class="tnote npane">${host(`win:${w.id}`, '')}</div>`;
+    if (w.type === 'page') return `${GRIP}<div class="anote npane">${host(`page:${w.id}`, '')}</div>`;
+    return '';
+  }
+  /* The ✎ pane's left edge is a divider, as in a Mac split view: dragged, the pane takes that share of the window (a
+     fifth to seven tenths), kept with the window, and a terminal beside it reflows as it goes; a double-click puts back
+     the usual width. */
+  function divider(r, id) {
+    const g = r.el.querySelector('.npane-grip'), pane = g && g.nextElementSibling;
+    if (!g || g.dataset.on || !pane || !pane.classList.contains('npane')) return;
+    g.dataset.on = '1';
+    const L0 = H.locate(id);
+    if (L0 && L0.w.paneW) pane.style.width = `${(L0.w.paneW * 100).toFixed(2)}%`;
+    g.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      // the edge keeps the distance from where it was pressed, and a terminal fits itself at most every 100 ms
+      const body = pane.parentElement.getBoundingClientRect(), off = e.clientX - pane.getBoundingClientRect().left;
+      let f = null, fitAt = 0;
+      const move = (ev) => {
+        f = Math.min(0.7, Math.max(0.2, (body.right - (ev.clientX - off)) / body.width));
+        pane.style.width = `${(f * 100).toFixed(2)}%`;
+        if (ev.timeStamp - fitAt >= 100) {
+          fitAt = ev.timeStamp;
+          H.fitSoon(0);
+        }
+      };
+      const up = () => {
+        g.removeEventListener('pointermove', move);
+        g.removeEventListener('pointerup', up);
+        g.removeEventListener('pointercancel', up);
+        pane.classList.remove('sizing');
+        H.fitSoon(0);
+        const L = H.locate(id);
+        if (f == null || !L) return;
+        L.w.paneW = +f.toFixed(4);
+        H.save();
+      };
+      if (e.isTrusted) g.setPointerCapture(e.pointerId);
+      pane.classList.add('sizing');
+      g.addEventListener('pointermove', move);
+      g.addEventListener('pointerup', up);
+      g.addEventListener('pointercancel', up);
+    });
+    g.addEventListener('dblclick', () => {
+      const L = H.locate(id);
+      if (!L || !L.w.paneW) return;
+      delete L.w.paneW;
+      pane.style.width = '';
+      H.fitSoon(60);
+      H.save();
+    });
+  }
+  function noteHTML(w) {
+    return `<div class="nd">${titleField('ntitle', `title:${w.noteId}`, '')}${host(`note:${w.noteId}`, '', 'nbody')}</div>`;
+  }
+
+  /* Mounts an editor in each note host of a window that is in the DOM. */
+  function attach(ws, w) {
+    const r = H.win(w.id);
+    if (!r) return;
+    const eds = ED.get(w.id) || new Map();
+    ED.set(w.id, eds);
+    if (w.type === 'page') bind(ws, w);
+    r.el.querySelectorAll('.nhost[data-key]').forEach((h) => {
+      const key = h.dataset.key;
+      if (eds.has(key)) return;
+      const page = key.startsWith('page:');
+      const editor = window.FlowNote.mount(h, {
+        key, className: `ned${h.dataset.cls ? ` ${h.dataset.cls}` : ''}`, placeholder: h.dataset.ph, value: valueFor(ws, key, w) || '',
+        writable: !page || !!PANE.get(w.id).key,
+        onChange: (v) => changed(w.id, key, v),
+        quotes: page,
+        found: page ? (text) => { const f = FOUND.get(w.id); return !!f && f.has(text); } : null,
+        onQuote: (text) => showQuote(w.id, text),
+        onOpenLink: (url) => H.openLink(w.id, url),
+        brief,
+        peek: (url, box) => peek(w.id, url, box),
+        folds: foldsOf(ws, key) || {},
+        onFolds: (f) => { const L = H.locate(w.id); if (L) setFolds(L.ws, key, f); },
+      });
+      editor.setVisible(r.vis === true);
+      eds.set(key, editor);
+    });
+    if (w.type === 'page') marks(ws, w);
+    LIT.set(w.id, lit(ws, w));
+    divider(r, w.id);
+  }
+  /* What is unfolded in a note is remembered with that note: the agent's window, the note, the page's record. */
+  function foldsOf(ws, key) {
+    const { kind, id } = split(key);
+    if (kind === 'win') { const w = H.findWin(ws, id); return w && w.folds; }
+    if (kind === 'page') { const b = PANE.get(id); const r = b && rec(b.key); return r && r.folds; }
+    const n = H.noteById(ws, id);
+    return n && n.folds;
+  }
+  function setFolds(ws, key, f) {
+    const { kind, id } = split(key);
+    const has = Object.keys(f).length;
+    let o = null;
+    if (kind === 'win') o = H.findWin(ws, id);
+    else if (kind === 'page') { const b = PANE.get(id); o = b && rec(b.key); }
+    else if (kind === 'note') o = H.noteById(ws, id);
+    if (!o) return;
+    if (has) o.folds = f;
+    else delete o.folds;
+    if (kind === 'page') o.at = Date.now();
+    H.save();
+  }
+  /* The page itself inside a note: one at a time, gone when folded. */
+  let peeks = 0;
+  function peek(winId, url, box) {
+    if (!window.FlowPage) {
+      console.error('page.js did not load, so a page cannot show inside a note');
+      return { setVisible: noopVisible, dispose: noopDispose };
+    }
+    const p = window.FlowPage.mount(box, { id: `peek-${winId}-${++peeks}`, url, bare: true, onOpen: (u) => H.openLink(winId, u) });
+    return { setVisible: (v) => p.setVisible(v), dispose: () => p.dispose() };
+  }
+  function setVisible(id, visible) {
+    const eds = ED.get(id);
+    if (eds) eds.forEach((e) => e.setVisible(visible));
+  }
+  const noopDispose = () => {};
+  const noopVisible = () => {};
+  function detach(id) {
+    // a note window going away leaves its place and size with its note (the size it had before ⤢, if it was so)
+    const L = H.locate(id), n = L && L.w.type === 'note' ? H.noteById(L.ws, L.w.noteId) : null;
+    if (n) { const g = L.w.max || L.w; n.place = { x: g.x, y: g.y, w: g.w, h: g.h }; }
+    const eds = ED.get(id);
+    if (eds) eds.forEach((e) => e.dispose());
+    ED.delete(id);
+    PANE.delete(id);
+    LIT.delete(id);
+    FOUND.delete(id);
+  }
+  function editorOf(id, key) {
+    const eds = ED.get(id);
+    return eds ? eds.get(key) || null : null;
+  }
+  /* Edit > Undo and Redo (app.js's menu actions) for what has the keys: true when it is in a note's text, which keeps
+     its own history, so nothing else may undo there. */
+  function history(el, back) {
+    if (!el) return false;
+    const t = el.closest && el.closest('.ntitle');
+    if (t) {
+      titleStep(t, back);
+      return true;
+    }
+    for (const eds of ED.values()) {
+      for (const e of eds.values()) {
+        if (!e.el.contains(el)) continue;
+        if (back) e.undo();
+        else e.redo();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /* Puts the model's text into a window's notes; a focused one is left alone unless force. */
+  function fill(ws, w, force) {
+    const r = H.win(w.id);
+    if (!r) return;
+    if (w.type === 'page') bind(ws, w);
+    const eds = ED.get(w.id);
+    if (eds) eds.forEach((e, key) => {
+      if (!force && e.el === document.activeElement) return;
+      const v = valueFor(ws, key, w);
+      if (v != null) e.set(v);
+    });
+    r.el.querySelectorAll('.ned[contenteditable][data-key^="title:"]').forEach((ed) => {
+      if (!force && ed === document.activeElement) return;
+      const v = valueFor(ws, ed.dataset.key, w);
+      if (v != null && ed.innerText.replace(/\n$/, '') !== v) {
+        ed.textContent = v;
+        TITLES.delete(ed);
+      }
+    });
+    if (w.type === 'note') heading(ws, w);
+    if (w.type === 'page') marks(ws, w);
+    relight(ws, w);
+  }
+
+  /* ---------- a page window's ✎ panel shows the note of the page on screen ---------- */
+  function bind(ws, w) {
+    const url = pageUrl(ws, w);
+    const k = key(url);
+    const n = H.noteById(ws, w.noteId);
+    const old = PANE.get(w.id);
+    PANE.set(w.id, { key: k, url, title: (n && n.title) || '' });
+    // a tab with no page has no note: its panel takes no typing until a page shows
+    const e = editorOf(w.id, `page:${w.id}`);
+    if (e) e.writable(!!k);
+    return !old || old.key !== k;
+  }
+  /* The page on screen changed (another tab, a link followed): its own note shows. */
+  function follow(ws, w) {
+    if (w.type !== 'page' || !bind(ws, w)) { const r = rec((PANE.get(w.id) || {}).key); if (r && !r.title && PANE.get(w.id).title) r.title = PANE.get(w.id).title; return; }
+    FOUND.delete(w.id);
+    const e = editorOf(w.id, `page:${w.id}`);
+    if (e) { e.set(valueFor(ws, `page:${w.id}`, w)); e.setFolds(foldsOf(ws, `page:${w.id}`) || {}); }
+    marks(ws, w);
+    relight(ws, w);
+  }
+  /* The page on screen highlights its quoted sentences; hovering one shows what was written under it. It says which
+     of them it has, so ↗ shows only where it can take the owner. */
+  let warnedMarks = false;
+  function marks(ws, w) {
+    const p = H.page(w.id);
+    if (!p) return;
+    if (typeof p.setMarks !== 'function') {
+      if (!warnedMarks) { warnedMarks = true; console.warn('page.js has no setMarks yet, so annotations are not highlighted on pages'); }
+      return;
+    }
+    const r = rec((PANE.get(w.id) || {}).key);
+    p.setMarks(marksOf(r ? r.note : ''), (texts) => {
+      FOUND.set(w.id, new Set(texts));
+      const e = editorOf(w.id, `page:${w.id}`);
+      if (e) e.repaint();
+    });
+  }
+  /* Another window showing the same page follows an edit made here. */
+  function paintOthers(fromId) {
+    const b = PANE.get(fromId);
+    if (!b) return;
+    for (const [id, x] of PANE) {
+      if (id === fromId || x.key !== b.key) continue;
+      const L = H.locate(id);
+      if (L) fill(L.ws, L.w);
+    }
+  }
+  let warnedFind = false;
+  function showQuote(id, text) {
+    const p = H.page(id);
+    if (!p) return;
+    if (typeof p.findQuote !== 'function') {
+      if (!warnedFind) { warnedFind = true; console.warn('page.js has no findQuote yet, so ↗ cannot scroll the page to a quoted sentence'); }
+      return;
+    }
+    p.findQuote(text).then((found) => {
+      if (found) return;
+      // the page changed since it said it had the sentence: its ↗ goes
+      const f = FOUND.get(id);
+      if (f) f.delete(String(text).trim());
+      const e = editorOf(id, `page:${id}`);
+      if (e) e.repaint();
+    }, (err) => console.error('could not look for the sentence on the page', err));
+  }
+  /* A click on a highlighted sentence in the page opens the ✎ panel at what was written under it. */
+  function onMark(id, text) {
+    const L = H.locate(id);
+    const r = L && rec((PANE.get(id) || {}).key);
+    if (!r) return;
+    setPane(L.ws, L.w, true, 'end');
+    const e = editorOf(id, `page:${id}`);
+    const lines = r.note.split('\n');
+    let off = 0, end = -1;
+    for (const line of lines) {
+      const start = off;
+      off += line.length + 1;
+      if (end < 0) {
+        if (line.startsWith(QUOTE) && line.slice(QUOTE.length).trim() === text) end = start + line.length;
+        continue;
+      }
+      if (!line.trim() || line.startsWith(QUOTE)) break;
+      end = start + line.length;
+    }
+    if (e && end >= 0) e.focusAt(end);
+  }
+
+  /* ---------- ✎: open or closed, bright when the window's note has something in it ---------- */
+  function paneKey(w) {
+    if (w.type === 'term' || w.type === 'team') return `win:${w.id}`;
+    if (w.type === 'page') return `page:${w.id}`;
+    return '';
+  }
+  function setPane(ws, w, on, at) {
+    const r = H.win(w.id);
+    if (!r) return;
+    w.noted = on;
+    r.el.classList.toggle('noted', on);
+    if (on) {
+      const e = editorOf(w.id, paneKey(w));
+      if (e) e.focus(at || 'end');
+    }
+    H.fitSoon(60);
+    H.save();
+  }
+  function toggle(ws, w) {
+    const r = H.win(w.id);
+    if (r) setPane(ws, w, !r.el.classList.contains('noted'));
+  }
+  function lit(ws, w) {
+    if (w.type === 'term' || w.type === 'team') return !!String(w.note || '').trim();
+    if (w.type === 'page') { const b = PANE.get(w.id) || { key: key(pageUrl(ws, w)) }; const r = rec(b.key); return !!(r && r.note.trim()); }
+    return false;
+  }
+  function relight(ws, w) {
+    const now = lit(ws, w);
+    if (LIT.get(w.id) === now) return false;
+    LIT.set(w.id, now);
+    H.renderTitle(ws, w);
+    return true;
+  }
+
+  /* ---------- note windows ---------- */
+  function open(ws, nid) {
+    const n = H.noteById(ws, nid);
+    let w = ws.windows.find((x) => x.noteId === nid), back = false;
+    if (!w) {
+      if (!n) return null;
+      const page = n.kind === 'page', p = !page && n.place;
+      if (p) {
+        // a note opened again comes back exactly where it was, at its size, and what is there now makes way, as for a
