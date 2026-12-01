@@ -1018,3 +1018,512 @@
       const page = n.kind === 'page', p = !page && n.place;
       if (p) {
         // a note opened again comes back exactly where it was, at its size, and what is there now makes way, as for a
+        // terminal reopened from its row (app.js's clear); without that, a place another window took meanwhile gives a
+        // free spot
+        const taken = !H.clear && ws.windows.some((o) => p.x < o.x + o.w && o.x < p.x + p.w && p.y < o.y + o.h && o.y < p.y + p.h);
+        const at = taken ? H.freeSpot(ws, p.w, p.h) : { x: p.x, y: p.y, w: p.w, h: p.h };
+        w = H.addWindow(ws, { id: H.newId('w'), type: 'note', noteId: nid, ...at }, null);
+        back = !taken && !!H.clear;
+      } else w = H.addWindow(ws, { id: H.newId('w'), type: page ? 'page' : 'note', noteId: nid, ...H.freeSpot(ws, page ? 46 : 34, page ? 62 : 46) });
+      H.renderSidebar();
+    }
+    H.focusWin(ws, w);
+    // once its space is on screen: clear makes room in the space shown
+    if (back) H.clear(ws, w);
+    focus(ws, w);
+    return w;
+  }
+  /* Going to a note window: its body takes the caret where it last was (the end the first time). */
+  function focus(ws, w) {
+    if (!w || w.type !== 'note') return;
+    const e = editorOf(w.id, `note:${w.noteId}`);
+    if (e) e.focus('last');
+  }
+  /* A line of a note shown in window w (Ask's chips): key 'note:<id>' for a note window's body, 'win:<id>' or
+     'page:<id>' for the ✎ pane, which opens. The caret goes to the start of line (1-based) and the line lights up. */
+  function goLine(ws, w, key, line) {
+    if (!w) return false;
+    if (/^(?:win|page):/.test(key) && !w.noted) setPane(ws, w, true);
+    const e = editorOf(w.id, key);
+    return !!e && e.lightLine(line);
+  }
+
+  /* A note's title is one line: Enter goes on to the body, a paste comes in as one line. */
+  function onTitleKey(e) {
+    const t = e.target.closest && e.target.closest('.ntitle');
+    if (!t) return;
+    // ⌘Z and ⇧⌘Z where the keys reach the title before the menu: the title's own steps; a key that moves the caret ends
+    // the run
+    if (/^(?:Arrow|Page|Home$|End$)/.test(e.key)) titleHist(t).run = '';
+    if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+      const k = e.key.toLowerCase();
+      if (k === 'z' || (k === 'y' && e.ctrlKey && !e.metaKey)) {
+        e.preventDefault();
+        titleStep(t, k === 'z' && !e.shiftKey);
+        return;
+      }
+    }
+    if (e.key !== 'Enter' || e.isComposing) return;
+    e.preventDefault();
+    const win = t.closest('.win');
+    const L = win && H.locate(win.dataset.id);
+    const b = L ? editorOf(L.w.id, `note:${L.w.noteId}`) : null;
+    if (b) b.focus('start');
+  }
+  function onTitlePaste(e) {
+    const t = e.target.closest && e.target.closest('.ntitle');
+    if (!t) return;
+    e.preventDefault();
+    // a paste is a step of its own
+    const h = titleHist(t);
+    h.run = '';
+    document.execCommand('insertText', false, e.clipboardData.getData('text/plain').replace(/\s*\n\s*/g, ' ').replace(/\s+$/, ''));
+    h.run = '';
+  }
+  function onTitleInput(e) {
+    const ed = e.target.closest && e.target.closest('.ntitle');
+    if (!ed || !ed.dataset.key) return;
+    recordTitle(ed, e.inputType || '');
+    const win = ed.closest('.win');
+    if (win) changed(win.dataset.id, ed.dataset.key, titleText(ed), ed);
+  }
+  // Chromium's own undo and redo commands on a title (from anywhere that sends them) take the same steps
+  function onTitleBefore(e) {
+    const t = e.target.closest && e.target.closest('.ntitle');
+    if (!t) return;
+    // the history starts from the title as it was before its first change
+    titleHist(t);
+    if (e.inputType !== 'historyUndo' && e.inputType !== 'historyRedo') return;
+    e.preventDefault();
+    titleStep(t, e.inputType === 'historyUndo');
+  }
+  function onTitleMoved(e) {
+    const t = e.target.closest && e.target.closest('.ntitle');
+    if (t && TITLES.has(t)) TITLES.get(t).run = '';
+  }
+
+  /* A note's title keeps its own undo, as its body does (FlowNote's mount): each key in a title renames the note and
+     redraws its row, and Chromium ends a typing run whenever a node in the window is removed, so its undo took a title
+     back a letter at a time. A run of typing, or of deleting, with the caret left alone is one step; text put in from
+     outside (fill) starts the history again. */
+  const TITLES = new WeakMap();
+  const titleText = (t) => t.innerText.replace(/\n$/, '').replace(/\n/g, ' ');
+  const titleRun = (type) => (/^insert(?:Text|CompositionText)$/.test(type) ? 'type' : /^delete(?:Content|Word)/.test(type) ? 'delete' : '');
+  function titleCaret(t) {
+    const sel = getSelection();
+    if (!sel.rangeCount || !t.contains(sel.anchorNode) || !t.contains(sel.focusNode)) return null;
+    const off = (node, o) => { const r = document.createRange(); r.selectNodeContents(t); r.setEnd(node, o); return r.toString().length; };
+    const a = off(sel.anchorNode, sel.anchorOffset), b = off(sel.focusNode, sel.focusOffset);
+    return { a: Math.min(a, b), b: Math.max(a, b) };
+  }
+  function titleSelect(t, a, b) {
+    const n = t.firstChild && t.firstChild.nodeType === 3 ? t.firstChild : null, len = n ? n.data.length : 0;
+    const r = document.createRange();
+    if (n) {
+      r.setStart(n, Math.min(a, len));
+      r.setEnd(n, Math.min(b, len));
+    } else r.setStart(t, 0);
+    const sel = getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+  }
+  function titleHist(t) {
+    let h = TITLES.get(t);
+    if (!h) {
+      h = { past: [], future: [], now: { text: t.textContent, at: null }, run: '' };
+      TITLES.set(t, h);
+    }
+    return h;
+  }
+  function recordTitle(t, type) {
+    const h = titleHist(t), text = t.textContent, at = titleCaret(t);
+    if (text !== h.now.text) {
+      const kind = titleRun(type), last = h.past[h.past.length - 1];
+      if (kind && kind === h.run && last) last.after = { text, at };
+      else if (h.past.push({ before: h.now, after: { text, at } }) > 200) h.past.shift();
+      h.run = kind;
+      h.future.length = 0;
+    }
+    h.now = { text, at };
+  }
+  function titleStep(t, back) {
+    const h = titleHist(t), step = (back ? h.past : h.future).pop();
+    if (!step) return;
+    (back ? h.future : h.past).push(step);
+    h.run = '';
+    const s = back ? step.before : step.after, at = s.at || { a: s.text.length, b: s.text.length };
+    t.textContent = s.text;
+    titleSelect(t, at.a, at.b);
+    h.now = { text: s.text, at: titleCaret(t) };
+    const win = t.closest('.win');
+    if (win && t.dataset.key) changed(win.dataset.id, t.dataset.key, titleText(t), t);
+  }
+
+  /* ---------- a clip is an annotation: the sentence goes into the page's own note, and the page highlights it ---------- */
+  function clip(id, text, url) {
+    const L = H.locate(id);
+    const quote = oneLine(text).trim();
+    if (!L || !quote) return;
+    const b = PANE.get(id);
+    const r = ensure(url || (b && b.url), b && b.title);
+    if (!r) return;
+    const body = r.note.replace(/\s+$/, '');
+    r.note = `${body}${body ? '\n\n' : ''}${QUOTE}${quote}\n`;
+    r.at = Date.now();
+    follow(L.ws, L.w);
+    fill(L.ws, L.w, true);
+    paintOthers(id);
+    setPane(L.ws, L.w, true, 'end');
+    H.scheduleSidebar();
+    H.save();
+  }
+  /* A page that loaded tells what it is; its record (if it has one, or once it is saved somewhere) keeps that. */
+  function seen(url, o = {}) {
+    const k = key(url);
+    if (!k) return;
+    /* What a page says about itself is not the owner's change (notes-merge.js). A record made here for a saved page
+       loses to one the owner changed in another window, but not to a deletion this window already knows of. */
+    let r = rec(k);
+    if (!r && H.workspaces().some((ws) => (ws.saved || []).some((s) => key(s.url) === k))) {
+      const was = PAGES[k];
+      r = ensure(url, o.title);
+      r.at = was && was.gone ? (was.at || 0) + 1 : 0;
+    }
+    if (!r) return;
+    let c = false;
+    if (o.title && o.title !== r.title) { r.title = o.title; c = true; }
+    if (o.about && o.about !== r.about) { r.about = o.about; c = true; }
+    if (!c) return;
+    r.seen = Date.now();
+    H.save();
+  }
+
+  /* ---------- a page's name: the one the owner gave it ('' for none), shown instead of its own title ---------- */
+  function nameOf(url) {
+    const r = rec(key(url));
+    return (r && r.name) || '';
+  }
+  /* title: the page's own title, for a record made here (the page had no notes and was not saved). */
+  function renamePage(url, name, title) {
+    const k = key(url);
+    if (!k) return false;
+    const v = oneLine(name).trim();
+    const r = rec(k) || (v ? ensure(url, oneLine(title).trim()) : null);
+    if (!r) return false;
+    let c = false;
+    if (!r.title && title) { r.title = oneLine(title).trim(); c = true; }
+    if ((r.name || '') !== v) {
+      if (v) r.name = v;
+      else delete r.name;
+      c = true;
+    }
+    if (!c) return false;
+    r.at = Date.now();
+    H.save();
+    H.renamed(k);
+    return true;
+  }
+
+  /* ---------- a redirect (the server's, or the page's own before any input) keeps the page: its record moves to where
+     the page landed, merging into one that is already there, and the address it left still finds it. A navigation the
+     owner makes is not a redirect: page.js reports only redirects. ---------- */
+  /* A bounce to sign in (a sign-in address, or one that carries the page it came from to go back to) is not the page
+     moving: the name stays where it was given. */
+  const RETURN = /^(?:next|return_?to|return_?url|redirect(?:_?uri|_?url|_?to)?|continue|callback(?:_?url)?|dest(?:ination)?|goto|target)$/i;
+  const SIGNIN = /(?:^|\/)(?:login|log-in|signin|sign-in|sign_in|auth|sso|oauth2?|authorize)(?:[/.]|$)/i;
+  function bounce(from, to) {
+    const t = new URL(to);
+    if (SIGNIN.test(t.pathname)) return true;
+    const fp = URL.canParse(from) ? new URL(from).pathname : '';
+    for (const [k, v] of t.searchParams) if (RETURN.test(k) || (fp.length > 1 && v.includes(fp))) return true;
+    return false;
+  }
+  function moved(from, to) {
+    const a = keyOf(key(from)), b = key(to);
+    if (!a || !b || a === b || keyOf(b) === a || bounce(from, to)) return false;
+    const src = PAGES[a];
+    const bk = keyOf(b) || b;
+    const dst = own(bk) ? PAGES[bk] : null;
+    /* Two pages that both hold the owner's words stay two pages. */
+    if (dst && ((dst.name && src.name && dst.name !== src.name) || (dst.note.trim() && src.note.trim() && !dst.note.includes(src.note.trim())))) return false;
+    if (!dst) {
+      PAGES[bk] = src;
+      src.url = plainUrl(to);
+    } else {
+      if (!dst.name && src.name) dst.name = src.name;
+      const t = src.note.trim();
+      if (t && !dst.note.includes(t)) dst.note = dst.note.trim() ? `${dst.note.replace(/\s+$/, '')}\n\n${src.note}` : src.note;
+      if (!dst.title && src.title) dst.title = src.title;
+      if (!dst.about && src.about) dst.about = src.about;
+      if (src.folds) dst.folds = { ...src.folds, ...(dst.folds || {}) };
+    }
+    const r = PAGES[bk];
+    r.from = [...new Set([...(r.from || []), a, ...(src.from || [])])].filter((k) => k !== bk);
+    r.at = Date.now();
+    PAGES[a] = { gone: true, at: r.at };
+    reindex();
+    const showing = [...PANE].filter(([, x]) => x.key === a || x.key === bk).map(([id]) => id);
+    for (const id of showing) {
+      const L = H.locate(id);
+      if (L) { PANE.delete(id); fill(L.ws, L.w, false); }
+    }
+    H.save();
+    H.renamed(bk);
+    return true;
+  }
+
+  /* ---------- records for the sidebar: the page in brief, and deleting what was written about a page ---------- */
+  function records() {
+    return Object.keys(PAGES).filter(own).map((k) => ({ key: k, url: PAGES[k].url, title: PAGES[k].title, name: PAGES[k].name || '', at: PAGES[k].at, hasNote: !!String(PAGES[k].note || '').trim() }));
+  }
+  function deletePage(k) {
+    const r = own(k) ? PAGES[k] : null;
+    if (!r) return null;
+    PAGES[k] = { gone: true, at: Date.now() };
+    reindex();
+    refreshKey(k);
+    H.save();
+    let undone = false;
+    return {
+      title: r.title || r.url,
+      undo: () => {
+        if (undone || rec(k)) return false;
+        undone = true;
+        PAGES[k] = { ...r, at: Date.now() };
+        reindex();
+        refreshKey(k);
+        H.save();
+        return true;
+      },
+    };
+  }
+  /* A closed page window's entry in ws.notes stays only while it holds something of the owner's: a page among its tabs
+     with text or a name in its record, or saved in any workspace; the entry in a section; another window on it. */
+  function unused(ws, w) {
+    const n = w && H.noteById(ws, w.noteId);
+    if (!n || n.kind !== 'page' || n.parent || String(n.body || '').trim() || (n.titleSet && n.title)) return false;
+    if (ws.windows.some((x) => x !== w && x.noteId === n.id)) return false;
+    const saved = new Set(H.workspaces().flatMap((x) => (x.saved || []).map((s) => key(s.url))));
+    return ![n.url, ...(w.tabs || []).map((t) => t && t.url)].map(key).filter(Boolean)
+      .some((k) => { const r = rec(k); return saved.has(k) || (r && (r.note.trim() || r.name)); });
+  }
+  function refreshKey(k) {
+    for (const [id, b] of PANE) {
+      if (b.key !== k) continue;
+      const L = H.locate(id);
+      if (L) fill(L.ws, L.w, true);
+    }
+    H.renderSidebar();
+  }
+  const siteOf = (url) => { const s = String(url || ''); return URL.canParse(s) ? new URL(s).hostname.replace(/^www\./, '') : s; };
+  /* The page in brief: its name as its row shows it (the owner's, else the title the row has, else its own), its site
+     unless that is the name, what it is about, the start of its note and its quoted sentences. */
+  function brief(url, title) {
+    const r = rec(key(url));
+    const el = document.createElement('div');
+    el.className = 'nbrief';
+    const add = (cls, text) => { if (!text) return; const d = document.createElement('div'); d.className = cls; d.textContent = text; el.appendChild(d); };
+    const site = siteOf(url);
+    const name = (r && r.name) || oneLine(title).trim() || (r && r.title) || site;
+    add('nb-t', name);
+    if (name !== site) add('nb-s', site);
+    add('nb-a', r && r.about);
+    if (r && r.note.trim()) {
+      const lines = r.note.split('\n').filter((l) => l.trim()).slice(0, 8);
+      lines.forEach((l) => (l.startsWith(QUOTE) ? add('nb-q', l.slice(QUOTE.length)) : add('nb-n', l)));
+    }
+    return el;
+  }
+
+  /* ---------- the store: load, save, other windows. A state saved before page records existed (no pages in it) has
+     its page notes moved into records once; after that a launch changes nothing, so a page comes back as it was left. */
+  function load(doc) {
+    use(window.FlowNotesMerge.merge({}, doc).pages);
+    return doc == null ? migrate() : 0;
+  }
+  function use(pages) {
+    PAGES = pages;
+    for (const r of Object.values(PAGES)) if (!r.gone) r.note = String(r.note || '');
+    reindex();
+  }
+  /* Old page notes (ws.notes entries of kind 'page') move into their page's record, written or not, so every page the
+     owner had stays in the state and ⌘K finds it until the owner's × removes it. Nothing is lost: text already in the
+     record is not added twice, a page without an address keeps its entry, an entry a window points at stays (empty),
+     and so does one in a section until the sidebar has moved it to its saved pages. */
+  function migrate() {
+    let moved = 0;
+    for (const ws of H.workspaces()) {
+      const used = new Set(ws.windows.map((w) => w.noteId).filter(Boolean));
+      for (const n of [...ws.notes]) {
+        if (n.kind !== 'page' || !key(n.url)) continue;
+        const text = String(n.body || '').replace(/\s+$/, '');
+        if (!rec(key(n.url))) moved++;
+        const r = ensure(n.url, n.title || '');
+        if (!r.title && n.title) r.title = n.title;
+        if (n.titleSet && n.title && !r.name) { r.name = n.title; moved++; }
+        if (text && !r.note.includes(text)) r.note = r.note.trim() ? `${r.note.replace(/\s+$/, '')}\n\n${text}` : text;
+        if (n.body || n.clips) moved++;
+        n.body = '';
+        delete n.clips;
+        if (!used.has(n.id) && !n.parent && Array.isArray(ws.saved)) { ws.notes.splice(ws.notes.indexOf(n), 1); moved++; }
+      }
+    }
+    return moved;
+  }
+  const pagesDoc = () => PAGES;
+  /* Another window saved: each record is taken from whichever copy changed it last (notes-merge.js; the store merges
+     the same way). A focused note is not rewritten under the caret (fill leaves it), and its next keystroke is newer. */
+  function remote(doc) {
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return;
+    use(window.FlowNotesMerge.merge(PAGES, doc).pages);
+  }
+
+  /* ---------- an agent's note stays with its Claude session when the agent ends, and comes back with it ---------- */
+  function keep(ws, w) {
+    if (!w || !w.sessionId || !(w.note || '').trim()) return false;
+    ws.sessionNotes = { ...(ws.sessionNotes || {}), [w.sessionId]: w.note };
+    return true;
+  }
+  function take(sid) {
+    for (const ws of H.workspaces()) {
+      const m = ws.sessionNotes;
+      if (m && Object.prototype.hasOwnProperty.call(m, sid)) {
+        const v = m[sid];
+        const rest = { ...m };
+        delete rest[sid];
+        if (Object.keys(rest).length) ws.sessionNotes = rest;
+        else delete ws.sessionNotes;
+        return v;
+      }
+    }
+    return '';
+  }
+
+  /* ---------- sections: a note or a page moves into a named section of its group. A section is a ws.notes entry of
+     kind 'folder' that holds 'note' or 'page'; an item points at its section with parent. ---------- */
+  const byId = (ws, id) => ws.notes.find((n) => n.id === id) || null;
+  const isSection = (n) => !!n && n.kind === 'folder';
+  const itemsOf = (ws, id) => ws.notes.filter((n) => (n.parent || null) === id);
+  function holdsOf(ws, f) {
+    if (f.holds) return f.holds;
+    const items = itemsOf(ws, f.id);
+    return items.length && items.every((n) => n.kind === 'page') ? 'page' : 'note';
+  }
+  const kindOf = (n) => (n.kind === 'page' ? 'page' : 'note');
+  const done = (v) => { H.renderSidebar(); H.save(); return v; };
+  function sections(ws, holds) {
+    return ws.notes.filter((n) => isSection(n) && (!holds || holdsOf(ws, n) === holds));
+  }
+  function sectionOf(ws, id) {
+    const n = byId(ws, id);
+    const f = n && n.parent ? byId(ws, n.parent) : null;
+    return isSection(f) ? f : null;
+  }
+  function newSection(ws, o = {}) {
+    const holds = o.holds === 'page' ? 'page' : 'note';
+    const title = String(o.title || '').trim() || 'new section';
+    const f = { id: H.newId('n'), kind: 'folder', title, holds };
+    const last = ws.notes.map((n, i) => (isSection(n) && holdsOf(ws, n) === holds ? i : -1)).filter((i) => i >= 0).pop();
+    ws.notes.splice(last == null ? ws.notes.length : last + 1, 0, f);
+    const item = o.item ? byId(ws, o.item) : null;
+    if (item && !isSection(item) && kindOf(item) === holds) item.parent = f.id;
+    return done(f);
+  }
+  /* A note renamed from the sidebar: its window's heading follows. A blank name takes the title away, so the note is
+     named by its first line again. */
+  function renameNote(ws, id, title) {
+    const n = byId(ws, id);
+    const t = oneLine(title).trim();
+    if (!n || isSection(n) || n.kind === 'page' || (t ? titled(n) && n.title === t : !titled(n))) return false;
+    n.title = t;
+    n.titleSet = !!t;
+    H.updateNoteTitle(ws, n);
+    ws.windows.filter((x) => x.noteId === id).forEach((x) => heading(ws, x));
+    return done(true);
+  }
+  function renameSection(ws, id, title) {
+    const f = byId(ws, id);
+    const t = String(title || '').trim();
+    if (!isSection(f) || !t) return false;
+    f.title = t;
+    return done(true);
+  }
+  function move(ws, id, sectionId) {
+    const n = byId(ws, id);
+    if (!n || isSection(n)) return false;
+    if (sectionId) {
+      const f = byId(ws, sectionId);
+      if (!isSection(f) || holdsOf(ws, f) !== kindOf(n)) return false;
+      n.parent = f.id;
+    } else delete n.parent;
+    return done(true);
+  }
+  /* A section to another workspace (to), with everything in it: its notes, the folders inside it and its saved pages.
+     Returns the ids of the notes that went, so their open windows can follow (app.js moveWindow); null when nothing
+     went. */
+  function moveSection(ws, id, to) {
+    const f = byId(ws, id);
+    if (!isSection(f) || !to || to === ws) return null;
+    const ids = new Set([f.id]);
+    for (let grew = true; grew;) {
+      grew = false;
+      ws.notes.forEach((n) => { if (n.parent != null && ids.has(n.parent) && !ids.has(n.id)) { ids.add(n.id); grew = true; } });
+    }
+    const going = ws.notes.filter((n) => ids.has(n.id));
+    ws.notes = ws.notes.filter((n) => !ids.has(n.id));
+    delete f.parent;
+    to.notes.push(...going);
+    const saved = (ws.saved || []).filter((s) => ids.has(s.section));
+    if (saved.length) {
+      ws.saved = ws.saved.filter((s) => !saved.includes(s));
+      (to.saved || (to.saved = [])).push(...saved);
+    }
+    done(true);
+    return [...ids];
+  }
+  /* Saved pages (sidebar's ws.saved) count as items of their section too. */
+  function removeSection(ws, id) {
+    const f = byId(ws, id);
+    if (!isSection(f) || itemsOf(ws, id).length || (ws.saved || []).some((x) => x.section === id)) return false;
+    ws.notes.splice(ws.notes.indexOf(f), 1);
+    return done(true);
+  }
+  /* Deleting closes the note's window; undo puts the note back in its place and its window where it was. */
+  function deleteNote(ws, id) {
+    const n = byId(ws, id);
+    if (!n || isSection(n)) return null;
+    const at = ws.notes.indexOf(n);
+    const wins = ws.windows.filter((w) => w.noteId === id).map((w) => ({ ...w }));
+    ws.windows.filter((w) => w.noteId === id).forEach((w) => { detach(w.id); H.removeWindow(ws, w); });
+    ws.notes.splice(at, 1);
+    let undone = false;
+    const undo = () => {
+      if (undone || byId(ws, id)) return false;
+      undone = true;
+      if (n.parent && !isSection(byId(ws, n.parent))) delete n.parent;
+      ws.notes.splice(Math.min(at, ws.notes.length), 0, n);
+      wins.forEach((w) => H.addWindow(ws, w));
+      return done(true);
+    };
+    done(true);
+    return { title: noteName(n) || 'untitled', undo };
+  }
+
+  function mount(hooks) {
+    H = hooks;
+    document.addEventListener('keydown', onTitleKey, true);
+    document.addEventListener('paste', onTitlePaste, true);
+    document.addEventListener('input', onTitleInput);
+    document.addEventListener('beforeinput', onTitleBefore, true);
+    document.addEventListener('mousedown', onTitleMoved, true);
+    document.addEventListener('focusout', onTitleMoved, true);
+  }
+
+  window.FlowNotes = {
+    mount, paneHTML, noteHTML, attach, detach, fill, setVisible, toggle, open, focus, goLine, noteName, clip, keep, take,
+    key, load, pagesDoc, remote, follow, lit, seen, onMark, records, deletePage, unused, brief, nameOf, renamePage, renameNote, moved,
+    newSection, renameSection, move, moveSection, removeSection, deleteNote, sections, sectionOf,
+    undo: (el) => history(el, true), redo: (el) => history(el, false),
+  };
+})();
+
