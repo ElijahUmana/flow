@@ -446,3 +446,227 @@ function decide(why) {
     if (!inFlow) leftAt = Date.now();
     clearTimeout(checkTimer);
     checking = inFlow;
+    if (inFlow) checkTimer = setTimeout(() => { if (checking) { checking = false; decide('no Mission Control answer'); } }, CHECK_MS);
+    addon.mission(inFlow);
+    // Flow out of the front for a moment (Mission Control from Flow's full-screen space can report another app) keeps
+    // what it knew: the four-finger-up wait and Mission Control run on, and the first look on coming back decides
+  }
+  const to = inFlow && !mission && !upTimer && !checking ? 'flow' : 'macos';
+  if (to === mode) return;
+  mode = to;
+  if (to === 'macos') liftAll();
+  changedAt = Date.now();
+  let values;
+  try {
+    values = to === 'flow' ? flowValues : macosValues(addon);
+  } catch (e) {
+    console.error(`[flow] trackpad: could not read macOS's gesture settings: ${e.message}`);
+    values = {};
+  }
+  addon.gestures(values);
+  // tried again at every hand-off, even after a refusal: Full Disk Access granted while Flow runs then works at the next
+  // time Flow comes to the front, with no restart
+  // macOS's Accessibility zoom gesture (three-finger double tap) is off while Flow is in front and the owner's everywhere
+  // else (owner, Nov 26 01:4x, after a night with it on in Flow too). Flow reads the fingers from the trackpad itself
+  // either way (takeTrackpad), so a refused write (no Full Disk Access) costs no finger.
+  addon.zoom(to === 'flow');
+  if (LOG) console.log(`[flow] trackpad: ${to === 'flow' ? 'Flow\'s' : 'macOS\'s'} gestures (${why}): ${JSON.stringify(values)}`);
+}
+
+/* Four fingers moved up in a Flow window: macOS opens Mission Control on that, so its gestures are macOS's at once,
+   before the Dock's window shows, and Flow's again if it never does. */
+/* Once macOS has the gestures (Mission Control, another app), it takes the touches that are down, and AppKit often
+   never tells Flow they lifted: Flow then held four fingers down forever, the board stayed busy, and every two-finger
+   swipe after it went nowhere (owner, Nov 9: one four-finger swipe up of 13 left no lift). So every Flow window is
+   told its fingers are off the trackpad the moment macOS takes the gestures. */
+/* Tells the pages in w's window whether three or more fingers are on the trackpad (guest-preload swallows their wheels). */
+function tellPages(w, many) {
+  for (const c of webContents.getAllWebContents()) if (c.hostWebContents === w.win.webContents && !c.isDestroyed()) c.send('flow:fingers', many);
+}
+/* Tells the pages in w's window how many fingers are on the trackpad, each time that changes, and where two fingers have
+   moved: a two-finger swipe between pages is one touch, and goes back or forward only when its fingers lift
+   (guest-preload.js). cancelled: the fingers were taken as lifted without a lift (macOS took the trackpad), which ends a
+   swipe without going, as Chrome's touchesCancelled does. */
+function tellTouch(w, n, t, extra) {
+  const m = { n, t, ...extra };
+  for (const c of webContents.getAllWebContents()) if (c.hostWebContents === w.win.webContents && !c.isDestroyed()) c.send('flow:touch', m);
+}
+/* A page that two fingers' touch (id, from its 'flow:touch' n 2) has just scrolled follows the fingers' moves from then
+   on, given the moves so far first in one 'flow:touch-trail', so its swipe sees every point Chrome's would. */
+function followTouch(page, id) {
+  for (const w of watched.values()) {
+    if (w.win.isDestroyed() || w.win.webContents !== page.hostWebContents || !w.two || w.two.id !== id || w.two.to.has(page)) continue;
+    w.two.to.add(page);
+    if (w.two.trail.length) page.send('flow:touch-trail', w.two.trail);
+  }
+}
+/* For a page that has just loaded: whether the trackpad stream runs (its wheels with no two fingers down are then never
+   a swipe: momentum, or a mouse) and how many fingers are down now. */
+function touchState(host) {
+  for (const w of watched.values()) if (!w.win.isDestroyed() && w.win.webContents === host) return { known: !!addon, n: w.n || 0 };
+  return { known: !!addon, n: 0 };
+}
+function liftAll() {
+  const t = Date.now();
+  for (const w of watched.values()) {
+    if (w.win.isDestroyed() || (w.n === 0 && !w.down)) continue;
+    if (w.n >= 3) tellPages(w, false);
+    if (w.n) tellTouch(w, 0, t, { cancelled: true });
+    w.n = 0;
+    w.down = false;
+    if (wanting.has(w.win.webContents)) w.win.webContents.send('fingers', { n: 0, t });
+  }
+}
+
+/* Fingers down with no touch event for STALE_MS have lifted somewhere Flow did not hear (macOS took them for Mission
+   Control or a desktop swipe, or the screen locked): AppKit sends a moving or resting finger an event every 8 to 16 ms,
+   so a quiet second means none is down. Without this Flow held three or four fingers down for good, the board stayed
+   busy and no two-finger swipe moved it (owner, Nov 9, twice). */
+let staleTimer = null;
+function armStale() {
+  clearTimeout(staleTimer);
+  staleTimer = setTimeout(() => {
+    staleTimer = null;
+    const now = Date.now();
+    for (const w of watched.values()) {
+      if (w.win.isDestroyed() || (w.n === 0 && !w.down) || now - (w.seen || 0) < STALE_MS) continue;
+      if (LOG) console.log(`[flow] touches: ${w.n} finger${w.n === 1 ? '' : 's'} with no event for ${now - (w.seen || 0)} ms, taken as lifted`);
+      if (w.n >= 3) tellPages(w, false);
+      if (w.n) tellTouch(w, 0, now, { cancelled: true });
+      w.n = 0;
+      w.down = false;
+      if (wanting.has(w.win.webContents)) w.win.webContents.send('fingers', { n: 0, t: now });
+    }
+  }, STALE_MS + 50);
+}
+
+function fourUp() {
+  if (!held || mode !== 'flow') return;
+  clearTimeout(upTimer);
+  upTimer = setTimeout(() => {
+    upTimer = null;
+    decide('no Mission Control after four fingers up');
+  }, UP_MS);
+  decide('four fingers up');
+}
+
+function handOff(r) {
+  if (!held) return;
+  if (r.front) {
+    front = { bundle: r.bundle, pid: r.pid };
+    decide(`${r.bundle || `pid ${r.pid}`} in front`);
+  } else if (r.mission) {
+    if (!looking) return;
+    // the first look since Flow came to the front: whatever it says, at once
+    if (checking) {
+      checking = false;
+      clearTimeout(checkTimer);
+      if (r.open === 1) {
+        clearTimeout(goneTimer);
+        goneTimer = null;
+        clearTimeout(upTimer);
+        upTimer = null;
+        mission = true;
+        decide('Mission Control showing as Flow came to the front');
+        return;
+      }
+      // a first look that misses a Mission Control seen before Flow left the front for a moment (its window drops off the
+      // list while it shows: owner, Nov 26 00:22) is gone only by the rule below; with none seen, Flow's at once
+      // back after a real absence (another app, another desktop): no Mission Control now is none, at once (owner, Nov 26
+      // 00:4x: "when I left Flow and came back, stuff does not immediately continue working")
+      if (!mission || Date.now() - leftAt > AWAY_MS) {
+        mission = false;
+        clearTimeout(goneTimer);
+        goneTimer = null;
+        decide('Flow in front, no Mission Control');
+        return;
+      }
+    }
+    // The Dock's Mission Control window can be off the window list for a moment while Mission Control stays open (owner,
+    // Nov 25 23:55: "gone" 2 s after it showed, with it still on screen; the gestures went back to Flow and a four-finger
+    // swipe there jumped to the first desktop). So it is gone only once it has stayed gone GONE_MS; it shows at once.
+    if (r.open === 1) {
+      clearTimeout(goneTimer);
+      goneTimer = null;
+      clearTimeout(upTimer);
+      upTimer = null;
+      if (mission) return;
+      mission = true;
+      decide(`Mission Control showing (window list read in ${Math.round(r.ms)} ms)`);
+      return;
+    }
+    if (!mission || goneTimer) return;
+    // Opened from Flow's full-screen space, Mission Control's window leaves the list for 0.17 to 0.35 s at a time while it
+    // shows (owner's, Nov 26 00:41). Gone is gone for GONE_MS whatever the fingers do: counting the owner's touches as
+    // Mission Control kept three fingers dead for minutes after it closed (Nov 26 00:28 to 00:31)
+    goneTimer = setTimeout(() => {
+      goneTimer = null;
+      if (!mission || !looking) return;
+      mission = false;
+      decide('Mission Control gone');
+    }, GONE_MS);
+    return;
+  } else if (r.gestures) {
+    if (r.failed) console.error(`[flow] trackpad: macOS did not take ${r.failed}`);
+    if (LOG) console.log(`[flow] trackpad: ${r.ok} gestures set in ${r.ms.toFixed(1)} ms, ${Math.round(r.t - changedAt)} ms after the hand-off began`);
+  } else if (r.zoom) {
+    if ((r.kept === 1) !== keptZoom) {
+      keptZoom = r.kept === 1;
+      try {
+        writeKept();
+      } catch (e) {
+        console.error(`[flow] trackpad: could not keep that the zoom gesture is off because of Flow: ${e.message}`);
+      }
+    }
+    if (LOG) console.log(`[flow] trackpad: zoom gesture ${r.on === 1 ? 'on' : r.on === 0 ? 'off' : 'not set'} in ${r.ms.toFixed(1)} ms, ${Math.round(r.t - changedAt)} ms after the hand-off began`);
+  }
+}
+
+/* A shell outside Flow that waits for this process to end and, if it ended still holding the trackpad (the kept file
+   still names it: no quit put it back, and no later Flow took it over), gives macOS its gestures (touch-restore.js,
+   which drops the file once all is back) and has activateSettings apply the stored settings. */
+function watchdog() {
+  const file = keptFile();
+  const log = path.join(app.getPath('userData'), 'trackpad-watchdog.log');
+  const script = `while kill -0 ${process.pid} 2>/dev/null; do sleep 1; done; grep -q '"pid":${process.pid},' ${shell(file)} 2>/dev/null || exit 0; ELECTRON_RUN_AS_NODE=1 ${shell(process.execPath)} ${shell(RESTORE)} ${shell(file)} ${shell(ADDON)} >>${shell(log)} 2>&1; ${shell(ACTIVATE)} -u >/dev/null 2>&1`;
+  try {
+    spawn('/bin/sh', ['-c', script], { detached: true, stdio: 'ignore' }).unref();
+  } catch (e) {
+    console.error(`[flow] trackpad: no watchdog, so a crash leaves macOS's gestures Flow's until the next quit: ${e.message}`);
+  }
+}
+
+/* Gives macOS its gestures for good (a quit). */
+function giveBack() {
+  if (!held) return;
+  held = false;
+  clearTimeout(upTimer);
+  upTimer = null;
+  let back = '';
+  try {
+    const g = addon.gesturesNow(macosValues(addon));
+    back = `${g.ok} gestures back in ${g.ms.toFixed(1)} ms${g.failed ? `, not ${g.failed}` : ''}`;
+  } catch (e) {
+    console.error(`[flow] trackpad: could not give macOS its gestures back at once: ${e.message}`);
+  }
+  const z = addon.zoomBackNow();
+  if (!z.ok) console.error('[flow] trackpad: macOS would not let Flow turn the zoom gesture back on; the next start tries again');
+  activate();
+  if (z.ok) {
+    try {
+      fs.rmSync(keptFile(), { force: true });
+    } catch (e) {
+      console.error(`[flow] trackpad: could not drop the kept settings: ${e.message}`);
+    }
+  }
+  console.log(`[flow] trackpad: macOS's gestures are back as they were (${back}${z.restored ? ', zoom gesture back on' : ''})`);
+}
+
+/* Scroll events held back from Flow's windows while a page's two-finger swipe between pages is tracking, as Chrome's
+   history swiper keeps them from the page (native/touch flow_touch.mm OnScroll ends a hold by itself). */
+function holdScroll(on) {
+  if (addon && typeof addon.holdScroll === 'function') addon.holdScroll(!!on);
+}
+
+module.exports = { start, watch, want, live, stop, takeTrackpad, giveBack, touchState, holdScroll, followTouch };
+
