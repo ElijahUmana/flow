@@ -669,4 +669,3 @@ function holdScroll(on) {
 }
 
 module.exports = { start, watch, want, live, stop, takeTrackpad, giveBack, touchState, holdScroll, followTouch };
-
