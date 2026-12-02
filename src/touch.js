@@ -222,3 +222,227 @@ function report(r) {
         out.pan = { dx: w.panX, dy: w.panY };
         w.panX = 0;
         w.panY = 0;
+      }
+    }
+    if (pl) {
+      const c = screen.getCursorScreenPoint(), b = w.win.getContentBounds();
+      Object.assign(out, { pinch: Math.exp(pl), x: c.x - b.x, y: c.y - b.y });
+    }
+  }
+  if (LOG && r.n !== w.n) {
+    const tail = w.recent && w.recent.length ? `; last moves (ms before the lift: pt right, up): ${w.recent.map(([t, x, y]) => `${Math.round(r.t - t)}: ${x.toFixed(1)},${y.toFixed(1)}`).join(' ')}` : '';
+    const lifted = r.n < 3 && w.down ? `; three or more moved ${Math.round(w.sx)} pt sideways, ${Math.round(w.sy)} pt up (${w.axis || 'no direction'})${tail}` : '';
+    if (r.n < 3 && w.down) w.recent = [];
+    console.log(`[flow] touches: ${r.n} finger${r.n === 1 ? '' : 's'} on a Flow window${lifted}`);
+  }
+  if ((r.n >= 3) !== (w.n >= 3)) tellPages(w, r.n >= 3);
+  if (r.n !== w.n) {
+    // a touch of two fingers begins (with whether this Mac scrolls naturally, which turns a swipe's direction) or ends
+    // (with where the fingers were last)
+    const two = r.n === 2 && !r.held ? { id: ++twoSeq, x: 0, y: 0, trail: [], to: new Set() } : null;
+    const extra = r.n === 2 ? { inv: naturalScrolling(), touch: two && two.id } : w.n === 2 && w.two ? { x: w.two.x, y: w.two.y } : null;
+    w.two = two;
+    tellTouch(w, r.n, r.t, extra);
+  }
+  if (tapped(w, r)) {
+    const c = screen.getCursorScreenPoint(), b = w.win.getContentBounds();
+    out.tap2 = { x: c.x - b.x, y: c.y - b.y };
+  }
+  w.n = r.n;
+  if (r.n < 3) { w.down = false; w.held = 0; }
+  if (wanting.has(w.win.webContents)) w.win.webContents.send('fingers', out);
+}
+
+/* A two-finger double tap (owner, Nov 7, 02-thoughts line 46; MAC_NOTES 58 c: double tap, then swipe the way the page
+   should go) is told to the pages in that window as 'flow:double-tap' { t }: the page under the fingers takes the
+   swipe that follows as back or forward (guest-preload.js). The window's own page hears it too, as 'fingers' tap2 { x,
+   y } at the pointer (returns true): on bare board it brings the space back to 100%, on a window zoomed out it fills
+   the view with that window (owner, Dec 18). A touch counts as a tap when two fingers were its most and it lasted at
+   most TAP_MS. */
+function tapped(w, r) {
+  if (r.n > 0 && w.n === 0) Object.assign(w, { touchAt: r.t, most: 0 });
+  if (r.n > 0) w.most = Math.max(w.most || 0, r.n);
+  if (r.n !== 0 || w.n === 0) return false;
+  const tap = w.most === 2 && r.t - w.touchAt <= TAP_MS;
+  if (tap && w.tapEnd && w.touchAt - w.tapEnd <= TAPS_MS) {
+    w.tapEnd = 0;
+    const host = w.win.webContents;
+    for (const c of webContents.getAllWebContents()) if (c.hostWebContents === host && !c.isDestroyed()) c.send('flow:double-tap', { t: r.t });
+    return true;
+  }
+  w.tapEnd = tap ? r.t : 0;
+  return false;
+}
+
+/* Loads the module and starts the stream; false when there is none. */
+function start() {
+  const wanted = process.env.FLOW_TOUCH_ADDON || process.platform === 'darwin';
+  if (!wanted || addon) return !!addon;
+  try {
+    const m = require(ADDON);
+    m.start((r) => {
+      try {
+        report(r);
+      } catch (e) {
+        console.error(`[flow] trackpad touches: a report failed: ${e.stack || e.message}`);
+      }
+    }, { trace: LOG });
+    addon = m;
+    if (typeof m.reattach === 'function') {
+      const { powerMonitor } = require('electron');
+      for (const ev of ['unlock-screen', 'resume', 'user-did-become-active']) powerMonitor.on(ev, () => {
+        try {
+          m.reattach();
+          liftAll();
+          if (LOG) console.log(`[flow] trackpad touches: watching again after ${ev}`);
+        } catch (e) {
+          console.error(`[flow] trackpad touches: could not watch again after ${ev}: ${e.message}`);
+        }
+      });
+    }
+  } catch (e) {
+    console.warn(`[flow] trackpad touches are off (three fingers step sub-workspaces on macOS's swipe alone): ${e.message}`);
+    return false;
+  }
+  // Flow sees three and four fingers only through the module, so macOS keeps its gestures when there is none
+  takeTrackpad();
+  return true;
+}
+
+/* A Flow window takes trackpad touches; its views are taken in again after each load, which can replace them. macOS's
+   own swipe goes to a page that takes the trackpad as 'fingers' { swipe: 'left' | 'right', t }, module or not: nav
+   decides what it moves (a step to the space beside, or nothing after two fingers moved the board; owner, Nov 7). */
+function watch(win) {
+  win.on('swipe', (_event, direction) => {
+    if (wanting.has(win.webContents) && (direction === 'left' || direction === 'right')) win.webContents.send('fingers', { swipe: direction, t: Date.now() });
+  });
+  if (!addon) return;
+  const take = () => {
+    if (win.isDestroyed()) return;
+    try {
+      const id = addon.watch(win.getNativeWindowHandle());
+      if (!watched.has(id)) watched.set(id, { win, n: 0, down: false, sx: 0, sy: 0, ss: 0, ls: 0, spread: 0, axis: null, sent: false, up: false, touchAt: 0, most: 0, tapEnd: 0 });
+      ids.set(win, id);
+    } catch (e) {
+      console.error(`[flow] trackpad touches: could not watch a window: ${e.message}`);
+    }
+  };
+  take();
+  win.webContents.on('did-finish-load', take);
+  win.once('closed', () => {
+    const id = ids.get(win);
+    if (id === undefined) return;
+    watched.delete(id);
+    addon.unwatch(id);
+  });
+}
+
+/* A Flow window's page takes the touches from now on. */
+function want(wc) {
+  wanting.add(wc);
+}
+
+/* Whether main's own handling of the legacy 'swipe' gives way on win: its page takes the trackpad, and watch passes the
+   swipe on to it, so nav decides what it moves. */
+function live(win) {
+  return wanting.has(win.webContents);
+}
+
+function stop() {
+  if (addon) addon.stop();
+  giveBack();
+}
+
+/* `defaults` for one stored setting: verb write or delete, with what follows the key. Only for putting back what a
+   Flow from before the hand-off (it turned the stored settings off for its whole run) left when it ended without
+   doing so itself. */
+const defaultsArgs = (verb, s, ...rest) => (s.at[0] === '-currentHost' ? ['-currentHost', verb, '-g', s.key, ...rest] : [verb, s.at[0], s.key, ...rest]);
+const putArgs = (s) => (s.value === null ? defaultsArgs('delete', s) : defaultsArgs('write', s, '-int', String(s.value)));
+// macOS takes trackpad settings at once only through activateSettings; without it they wait for the next login.
+function activate() {
+  try {
+    execFileSync(ACTIVATE, ['-u'], { stdio: 'ignore', timeout: 10000 });
+  } catch (e) {
+    console.error(`[flow] trackpad: macOS did not take the gesture settings at once: ${e.message}`);
+  }
+}
+function setAll(list) {
+  for (const s of list) {
+    try {
+      execFileSync(DEFAULTS, putArgs(s), { stdio: 'ignore', timeout: 5000 });
+    } catch (e) {
+      // delete of a key that is not there exits 1, which is the state wanted
+      if (s.value !== null) console.error(`[flow] trackpad: could not set ${s.key}: ${e.message}`);
+    }
+  }
+  activate();
+}
+
+/* What a run that ended still holding the trackpad left, and whose watchdog did not put back: macOS gets it now. */
+function putBackLeft(left) {
+  if (Array.isArray(left.settings)) {
+    setAll(left.settings);
+    console.log(`[flow] trackpad: put back the stored gesture settings Flow ${left.pid} left off`);
+  } else if (left.zoom) {
+    if (!addon.zoomNow(true)) {
+      console.error(`[flow] trackpad: macOS would not let Flow turn the zoom gesture back on that Flow ${left.pid} left off`);
+      return false;
+    }
+    console.log(`[flow] trackpad: turned back on the zoom gesture Flow ${left.pid} left off`);
+  }
+  if (!Array.isArray(left.settings)) activate();
+  return true;
+}
+
+function writeKept() {
+  fs.writeFileSync(keptFile(), JSON.stringify({ pid: process.pid, v: 2, zoom: keptZoom }));
+}
+
+/* Starts the hand-off (MAC_NOTES 32 b, 54, 60; owner, Nov 8). */
+function takeTrackpad() {
+  if (!ownsTrackpad() || held) return;
+  if (typeof addon.gestures !== 'function') {
+    console.warn('[flow] trackpad: this build of the touch module cannot hand macOS\'s gestures over, so macOS keeps them');
+    return;
+  }
+  let left = null;
+  try {
+    left = JSON.parse(fs.readFileSync(keptFile(), 'utf8'));
+  } catch (e) {
+    if (e.code !== 'ENOENT') console.error(`[flow] trackpad: could not read what an earlier Flow left: ${e.message}`);
+  }
+  if (left && !putBackLeft(left)) return;
+  let mac;
+  try {
+    mac = macosValues(addon);
+  } catch (e) {
+    console.error(`[flow] trackpad: could not read macOS's gesture settings, so macOS keeps them: ${e.message}`);
+    return;
+  }
+  flowValues = Object.fromEntries(Object.keys(mac).map((k) => [k, 0]));
+  try {
+    writeKept();
+  } catch (e) {
+    console.error(`[flow] trackpad: could not keep what macOS had, so macOS keeps its gestures: ${e.message}`);
+    return;
+  }
+  held = true;
+  watchdog();
+  if (typeof addon.source === 'function') addon.source('trackpad');
+  const f = addon.front();
+  ownBundle = f.own;
+  front = { bundle: f.bundle, pid: f.pid };
+  const missing = TAKEN.filter((k) => !(k in mac));
+  console.log(`[flow] trackpad: macOS's ${Object.keys(mac).join(', ')} and the zoom gesture are Flow's while Flow is in front, macOS's elsewhere and in Mission Control${missing.length ? `; macOS stores no ${missing.join(', ')}, so it keeps those` : ''}`);
+  decide('start');
+}
+
+/* Whose the gestures are now: Flow's when Flow is in front, no Mission Control shows and none is coming. */
+function decide(why) {
+  if (!held) return;
+  const inFlow = !!front && (ownBundle ? front.bundle === ownBundle : front.pid === process.pid);
+  if (inFlow !== looking) {
+    looking = inFlow;
+    if (!inFlow) leftAt = Date.now();
+    clearTimeout(checkTimer);
+    checking = inFlow;
