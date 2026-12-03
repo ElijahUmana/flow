@@ -1,0 +1,66 @@
+/* Ask (ask.js): the panel under ⌘K's field, over the board. Flow's own look: the dark glass of its menus and cards,
+   lowercase copy, the sidebar's type sizes. Each place is a numbered row; under it, the lines quoted from it, with a
+   gutter saying who said it (you, claude) or which line it is, and the words that matched lit. */
+.askp{position:fixed;z-index:95;display:flex;flex-direction:column;background:rgba(24,24,28,.975);border:1px solid #34343a;border-radius:11px;box-shadow:0 22px 60px rgba(0,0,0,.55),0 0 0 .5px rgba(255,255,255,.04) inset;backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px);color:var(--text);font:12.5px/1.5 var(--sans);overflow:hidden;animation:askin .16s cubic-bezier(.2,.9,.3,1)}
+.askp[hidden]{display:none}
+@keyframes askin{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+.ask-scroll{flex:1;min-height:0;overflow-y:auto;padding:12px 10px 6px;scrollbar-width:thin;scrollbar-color:#3a3a40 transparent}
+.ask-turn+.ask-turn{margin-top:14px;padding-top:12px;border-top:1px solid #29292e}
+.ask-turn.old{opacity:.7}
+.ask-turn.old:hover{opacity:1}
+.ask-q{padding:0 6px 8px;font-size:13.5px;font-weight:600;color:#f0f0f2;line-height:1.4;overflow-wrap:anywhere}
+.ask-q::before{content:"✦";display:inline-block;width:18px;color:#8fb4ff;font-weight:400;font-size:11px;vertical-align:1px}
+.ask-wait{margin:0 6px;font-size:12.5px;color:transparent;background:linear-gradient(90deg,#6c6c73 0%,#6c6c73 35%,#d6d6dc 50%,#6c6c73 65%,#6c6c73 100%) 0 0/300% 100%;-webkit-background-clip:text;background-clip:text;animation:askshine 1.4s linear infinite;padding:1px 0 6px}
+@keyframes askshine{from{background-position:100% 0}to{background-position:0 0}}
+.ask-err{margin:0 6px 6px;font-size:12.5px;color:#e3b5a4;background:rgba(217,119,87,.09);border:1px solid rgba(217,119,87,.25);border-radius:7px;padding:6px 10px}
+.ask-none{margin:0 6px 6px;font-size:12.5px;color:var(--dim)}
+/* the VM did not answer (Addendum D): said once, warmly, above the Mac's own word results */
+.ask-note{margin:0 6px 8px;font-size:11.5px;color:#d9b48c}
+
+/* the answer as prose (Addendum C): what was said, quoted and a little brighter, joined by plain sentences of facts;
+   a sentence that opens its turn shows it on hover; a place's number follows what was said there */
+.ask-prose{padding:0 6px 2px;font-size:13px;line-height:1.62;color:#c9c9cf;overflow-wrap:anywhere}
+.ask-prose p{margin:0 0 8px}
+.aps.said{color:#f0f0f2}
+.aps.go{cursor:pointer;border-radius:3px;transition:background .1s}
+.aps.go:hover{background:rgba(255,255,255,.06)}
+.aps mark{background:rgba(255,206,92,.14);color:#fbe7b5;border-radius:2px;text-decoration:none}
+.askm{display:inline-flex;align-items:center;justify-content:center;min-width:15px;height:15px;padding:0 3px;margin:0 2px 0 3px;border-radius:4px;background:rgba(143,180,255,.15);color:#a9c5ff;font:600 9.5px/1 var(--sans);vertical-align:1.5px;cursor:pointer}
+.askm:hover{background:rgba(143,180,255,.34);color:#fff}
+.ask-sh{margin:6px 6px 4px;font-size:10.5px;letter-spacing:.5px;text-transform:uppercase;color:var(--faint)}
+
+/* a place: number, kind, title and where it is on one line; its lines under it */
+.ask-src{display:flex;flex-direction:column;gap:2px}
+.askc{padding:7px 8px 7px;border-radius:8px;cursor:pointer;color:#d2d2d6;transition:background .1s}
+.askc.sel{background:#232328;box-shadow:inset 0 0 0 1px #33333a}
+.askc-h{display:flex;align-items:baseline;gap:8px;min-width:0}
+.askc-n{flex:none;align-self:center;width:17px;height:17px;border-radius:5px;display:flex;align-items:center;justify-content:center;font:600 10px/1 var(--sans);background:rgba(255,255,255,.07);color:#a6a6ad}
+.askc.sel .askc-n{background:rgba(143,180,255,.2);color:#c3d6ff}
+.askc-g{flex:none;width:14px;text-align:center;font-size:10.5px;color:#6c6c72}
+.askc-tt{flex:0 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#ececf0;font-weight:550}
+.askc-w{flex:1 1 0;min-width:40px;font-size:10.5px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.askc-y{margin:1px 0 0 47px;font-size:10.5px;color:#8a8a91}
+.askc-l{margin:4px 0 0 25px;display:flex;flex-direction:column;gap:1px}
+/* a quoted line: a gutter (you / claude t6, or the line's number), then the text, two lines at most */
+.askq{display:flex;gap:8px;padding:2px 6px 2px 0;border-radius:5px;font-size:12px;line-height:1.5;color:#b9b9c0}
+.askq:hover{background:rgba(255,255,255,.045);color:#e2e2e6}
+.askq-g{flex:none;width:58px;padding-left:8px;border-left:2px solid #34343b;font-size:10px;line-height:18px;color:#6e6e75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.askq-g.you{border-left-color:rgba(143,180,255,.55);color:#8ea6d6}
+.askq-g.them{border-left-color:rgba(217,119,87,.55);color:#c49482}
+.askq-g.n{font:10px/18px var(--mono)}
+.askq-t{flex:1;min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.askq.mono .askq-t{font:11.5px/1.55 var(--mono);color:#b4b4bb}
+.askq mark{background:rgba(255,206,92,.14);color:#fbe7b5;border-radius:2px;box-shadow:0 0 0 1px rgba(255,206,92,.08);text-decoration:none}
+.askq-more{margin-left:66px;font-size:10.5px;color:#5f5f66}
+.ask-more{margin:0 6px;padding:2px 9px;border:1px solid #33333a;border-radius:6px;font-size:11px;color:var(--faint)}
+.ask-more:hover{color:var(--dim);border-color:#44444b}
+
+.ask-foot{flex:none;display:flex;align-items:center;gap:10px;padding:7px 14px 8px;border-top:1px solid #28282d;font-size:10.5px;color:var(--faint);white-space:nowrap}
+.ask-state{color:#7c7c83;overflow:hidden;text-overflow:ellipsis;min-width:0}
+/* where Ask searches (Addendum E): a click switches between the VM and this Mac */
+.ask-on{flex:none;padding:1px 7px;margin-left:-7px;border-radius:5px;color:#8d8d94}
+.ask-on:hover{background:rgba(255,255,255,.07);color:#d6d6dc}
+.ask-on.off{color:#d9b48c}
+.ask-busy{color:transparent;background:linear-gradient(90deg,#5d5d63 0%,#5d5d63 35%,#bdbdc3 50%,#5d5d63 65%,#5d5d63 100%) 0 0/300% 100%;-webkit-background-clip:text;background-clip:text;animation:askshine 1.4s linear infinite}
+.ask-keys{margin-left:auto;color:#55555b}
+.ask-keys b{font-weight:500;color:#77777e}
