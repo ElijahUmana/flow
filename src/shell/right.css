@@ -1,0 +1,44 @@
+/* The right sidebar (shell/right.js): the workspace on screen, the mirror of the left sidebar on the window's right edge.
+   It always sits over the board, so no window changes size (PRINCIPLES.md A0.1); pinned, its width (--shell-right) is out
+   of the view's usable part (nav.js insetR), and what centers on the board centers in what is left. */
+body.shell-right-pinned .dock,body.shell-right-pinned .toast{left:calc(50% - (var(--sbpush,0px) + var(--shell-right,0px)) / 2)}
+body.shell-right-pinned .edge.r{right:calc(var(--sbpush,0px) + var(--shell-right,0px))}
+body.shell-right-pinned .viewport.drop::after{right:calc(var(--sbpush,0px) + var(--shell-right,0px) + 6px)}
+
+.rp-edge{position:fixed;top:0;right:0;bottom:0;width:3px;z-index:99}
+.rp-edge[hidden]{display:none}
+
+.rp{--rp-z:1;position:fixed;top:0;right:0;bottom:0;width:var(--rp-w,300px);z-index:100;display:flex;flex-direction:column;
+  background:#131315;border-left:1px solid rgba(255,255,255,.08);box-shadow:-24px 0 60px rgba(0,0,0,.5);color:var(--text);will-change:transform;
+  font-size:12.5px;-webkit-font-smoothing:antialiased;
+  transform:translateX(calc(100% + 32px));visibility:hidden;
+  transition:transform .22s cubic-bezier(.22,.82,.2,1),visibility 0s linear .22s}
+.rp.on{transform:none;visibility:visible;transition:transform .22s cubic-bezier(.22,.82,.2,1),visibility 0s}
+body.shell-right-pinned .rp{background:#141416;box-shadow:none;border-left-color:var(--line)}
+body.rp-sizing .rp{transition:none}
+body.rp-sizing,body.rp-sizing *{cursor:ew-resize!important;-webkit-user-select:none;user-select:none}
+
+.rp-grip{position:absolute;top:0;bottom:0;left:-4px;width:8px;cursor:ew-resize;z-index:3}
+.rp-grip::after{content:"";position:absolute;top:0;bottom:0;left:3px;width:2px;background:transparent;transition:background .15s}
+.rp-grip:hover::after,body.rp-sizing .rp-grip::after{background:rgba(255,255,255,.16)}
+
+/* its head: the workspace's name on one quiet line, level with the left sidebar's window buttons */
+.rp-head{flex:none;display:flex;align-items:center;gap:8px;height:38px;padding:0 6px 0 16px;zoom:var(--rp-z);-webkit-app-region:drag}
+.rp-name{flex:1;min-width:0;font-size:11.5px;font-weight:500;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rp-head button{flex:none;display:flex;align-items:center;justify-content:center;width:26px;height:24px;border-radius:6px;color:var(--faint);opacity:0;-webkit-app-region:no-drag;transition:background .15s,color .15s,opacity .15s}
+.rp:hover .rp-head button,.rp-pin.on{opacity:1}
+.rp-head button:hover{background:rgba(255,255,255,.07);color:#fff}
+.rp-pin svg{width:15px;height:15px;display:block}
+.rp-pin svg .fill{fill:currentColor;opacity:0;transition:opacity .15s}
+.rp-pin.on{color:#a3a3a9}
+.rp-pin.on svg .fill{opacity:1}
+
+/* what is in it (sidebar.js renderHere): the rows the left sidebar had, at this sidebar's own zoom */
+.rp-list{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:0 6px 14px;outline:none;zoom:var(--rp-z);will-change:transform}
+.rp-list::-webkit-scrollbar{width:8px}
+.rp-list::-webkit-scrollbar-track{background:transparent}
+.rp-list::-webkit-scrollbar-thumb{background:transparent;border-radius:4px;border:2px solid transparent;background-clip:padding-box}
+.rp-list:hover::-webkit-scrollbar-thumb{background-color:rgba(255,255,255,.13)}
+.rp-list::-webkit-scrollbar-thumb:hover{background-color:rgba(255,255,255,.24)}
+.rp-list .wsc{padding-left:0}
+.rp-list>.wsc>.grp:first-child{padding-top:2px}
