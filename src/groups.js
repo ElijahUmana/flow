@@ -100,3 +100,105 @@ function mount(h) {
 
   /* The name strip: a click flies to the group (it fills the screen, never past 100%), the way a Miro frame's name does
      (owner, Nov 7 image 02-03); a drag moves every window of the group together; a double-click on a group already filling
+     the screen renames it in place. */
+  function wire(f, gid) {
+    f.label.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const ws = h.current(), g = ws && groupsOf(ws).find((x) => x.id === gid);
+      if (!g || f.label.isContentEditable) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.detail >= 2) { if (h.fills(ws, box(ws, g))) rename(ws, g); return; }
+      if (!e.isTrusted) return;
+      const wins = winsOf(ws, g), z = h.nav.zoom(ws), { vw, vh } = h.size();
+      const start = wins.map((w) => ({ w, x: w.x, y: w.y }));
+      const sx = e.clientX, sy = e.clientY, before = h.snap();
+      let moved = false;
+      h.busy(true);
+      wins.forEach((w) => { const el = h.elOf(w); if (el) el.classList.add('drag'); });
+      const move = (ev) => {
+        if (!moved && Math.hypot(ev.clientX - sx, ev.clientY - sy) < 3) return;
+        moved = true;
+        const dx = ((ev.clientX - sx) / z / vw) * 100, dy = ((ev.clientY - sy) / z / vh) * 100;
+        start.forEach((s) => { s.w.x = s.x + dx; s.w.y = s.y + dy; s.w.max = null; h.apply(s.w); });
+        render();
+      };
+      /* Once moved, however the press ends the windows stay where they are, as one step ⌘Z puts back. */
+      const end = (ev) => {
+        wins.forEach((w) => { const el = h.elOf(w); if (el) el.classList.remove('drag'); });
+        h.busy(false);
+        if (moved) { h.board(() => { h.settle(ws); h.changed(ws); }, before); return; }
+        if (ev.type === 'pointerup' && ev.detail < 2) goTo(ws, g);
+      };
+      window.FlowNav.follow(e, f.label, move, end, end);
+    });
+  }
+
+  /* Flies to the group: the view glides so it fills the screen. Already filling it, a click leaves the view alone. */
+  function goTo(ws, g) {
+    const b = box(ws, g);
+    if (!b || h.fills(ws, b)) return;
+    h.frame(ws, b);
+  }
+  /* The whole space at once (owner, Nov 7 image 02-03): every window and every group's name in view, never past 100%. */
+  function seeAll(ws) {
+    const gs = h.windows(ws).map((w) => h.geo(w));
+    if (!gs.length) return false;
+    const x0 = Math.min(...gs.map((r) => r.x)), y0 = Math.min(...gs.map((r) => r.y));
+    const x1 = Math.max(...gs.map((r) => r.x + r.w)), y1 = Math.max(...gs.map((r) => r.y + r.h));
+    // room above for the top group's name, which keeps its size on screen
+    const lift = here(ws).length ? (LABEL_PX / h.size().vh) * 100 * 2 : 0;
+    h.frame(ws, { x: x0 - PAD, y: y0 - PAD - lift, w: x1 - x0 + 2 * PAD, h: y1 - y0 + 2 * PAD + lift });
+    return true;
+  }
+  function rename(ws, g) {
+    const f = frames.get(g.id);
+    if (!f) return;
+    const el = f.label, was = g.name;
+    el.contentEditable = 'plaintext-only';
+    el.focus();
+    const r = document.createRange();
+    r.selectNodeContents(el);
+    const s = getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+    const done = (keep) => {
+      el.removeEventListener('keydown', key);
+      el.removeEventListener('blur', blur);
+      el.contentEditable = 'false';
+      const name = el.textContent.trim();
+      g.name = keep && name ? name : was;
+      el.textContent = g.name;
+      if (g.name !== was) h.changed(ws);
+    };
+    const key = (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); done(true); el.blur(); }
+      else if (e.key === 'Escape') { e.preventDefault(); done(false); el.blur(); }
+    };
+    const blur = () => done(true);
+    el.addEventListener('keydown', key);
+    el.addEventListener('blur', blur, { once: true });
+  }
+
+  /* ⌘G: the selected windows become one group (a window already in another group leaves it). */
+  function group(ws) {
+    const ids = [...selected].filter((id) => ws.windows.some((o) => o.id === id));
+    if (ids.length < 2) return false;
+    for (const g of groupsOf(ws)) g.ids = g.ids.filter((id) => !ids.includes(id));
+    prune(ws);
+    const n = groupsOf(ws).length + 1;
+    const g = { id: MARK + h.newId('g'), name: `group ${n}`, ids };
+    groupsOf(ws).push(g);
+    clearSelection();
+    render();
+    h.changed(ws);
+    return g;
+  }
+  /* ⇧⌘G: the groups of the selection, or of the window in front, come apart; their windows stay where they are. */
+  function ungroup(ws, ids) {
+    const take = new Set(ids && ids.length ? ids : [...selected]);
+    const list = groupsOf(ws), gone = list.filter((g) => g.ids.some((id) => take.has(id)));
+    if (!gone.length) return false;
+    gone.forEach((g) => list.splice(list.indexOf(g), 1));
+    clearSelection();
+    render();
