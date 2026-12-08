@@ -31,6 +31,3 @@
   else root.FlowNotesMerge = api;
 })(this);
 
-
-
-
