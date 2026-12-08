@@ -5,24 +5,20 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; font-src 'self' data:; connect-src 'self'">
 <title>Flow</title>
 <link rel="stylesheet" href="vendor/xterm/xterm.css">
-<link rel="stylesheet" href="app.css"><link rel="stylesheet" href="term.css"><link rel="stylesheet" href="page.css"><link rel="stylesheet" href="sidebar.css"><link rel="stylesheet" href="files.css"><link rel="stylesheet" href="wsbg.css"><link rel="stylesheet" href="notes.css">
+<link rel="stylesheet" href="app.css"><link rel="stylesheet" href="term.css"><link rel="stylesheet" href="page.css"><link rel="stylesheet" href="sidebar.css"><link rel="stylesheet" href="files.css"><link rel="stylesheet" href="wsbg.css"><link rel="stylesheet" href="notes.css"><link rel="stylesheet" href="ports-view.css"><link rel="stylesheet" href="trash.css"><link rel="stylesheet" href="shell/right.css"><link rel="stylesheet" href="space/chat.css"><link rel="stylesheet" href="ask.css">
 </head>
 <body>
 <div class="app">
   <aside class="sb" id="sb">
     <div class="sb-in">
-      <div class="sb-top"><input class="sb-search" id="q" placeholder="search  (⌘K)" spellcheck="false" autocomplete="off"></div>
-      <div class="sb-list" id="sblist"></div>
-      <div class="sb-foot"><button id="collapse" title="hide the sidebar (⌘\)">‹</button></div>
+      <div class="sb-top"><div class="wctl" id="wctl"><button data-w="close" title="close"></button><button data-w="minimize" title="minimize"></button><button data-w="maximize" title="maximize"></button></div><button class="wmenu" data-w="menu" title="menu">⋯</button><input class="sb-search" id="q" placeholder="search  (⌘K)" spellcheck="false" autocomplete="off"></div>
+      <nav class="spaces" id="spaces" hidden></nav>
+      <div class="sb-list" id="sblist" tabindex="-1"></div>
+      <div class="sb-trash" id="sbtrash"></div>
+      <div class="sb-foot"><button id="sbpin" title="keep the sidebar open or let it hide at the left edge (⌘S)"></button><button id="sbnew" title="new workspace">+</button></div>
     </div>
   </aside>
-  <button class="expand" id="expand" title="show the sidebar (⌘\)">›</button>
   <main class="stage" id="stage">
-    <div class="menubar">
-      <nav class="spaces" id="spaces"></nav>
-      <div class="mb-right">
-      </div>
-    </div>
     <div class="viewport" id="viewport">
       <div class="track" id="track"></div>
       <div class="edge l" id="edgeL"></div>
@@ -34,7 +30,7 @@
       <button data-k="team">◫<span>new team</span></button>
       <button data-k="note">✎<span>new note</span></button>
       <button data-k="page">↗<span>new page</span></button>
-      <button data-k="zone">◳<span>new sub-workspace</span></button>
+      <button data-k="inside">◳<span>new workspace inside</span></button>
       <button data-k="arrange">▦<span>arrange</span></button>
     </div>
     <div class="toast" id="toast"></div>
@@ -47,21 +43,32 @@
 <script src="term.js"></script>
 <script src="page.js"></script>
 <script src="dock.js"></script>
-<script src="arrange.js"></script>
+<script src="layout/layout.js"></script>
+<script src="arranger.js"></script>
 <script src="beside.js"></script>
 <script src="wsbg.js"></script>
+<script src="tree.js"></script>
 <script src="nav.js"></script>
 <script src="overview.js"></script>
 <script src="groups.js"></script>
 <script src="teams.js"></script>
 <script src="notes-merge.js"></script>
+<script src="page-key.js"></script>
 <script src="notes.js"></script>
 <script src="files.js"></script>
 <script src="sidebar.js"></script>
+<script src="shell.js"></script>
+<script src="ports-view.js"></script>
+<script src="trash.js"></script>
+<script src="frame.js"></script>
+<script src="layout/layout.js"></script>
+<script src="space/ctl.js"></script>
+<script src="space/agents.js"></script>
+<script src="space/chat.js"></script>
+<script src="shell/right.js"></script>
+<script src="goto.js"></script>
+<script src="ask.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
-
-
-
 
