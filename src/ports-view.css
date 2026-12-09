@@ -1,0 +1,18 @@
+/* The Ports view (ports-view.js): a card at the top right in the setup card's look (app.css .setup), sections as the
+   sidebar's, numbers in the terminal font. */
+.ports{position:fixed;z-index:110;right:14px;top:12px;width:480px;max-width:calc(100% - 28px);max-height:calc(100% - 24px);display:none;flex-direction:column;border:1px solid #34343a;border-radius:10px;background:rgba(24,24,27,.98);box-shadow:0 18px 55px rgba(0,0,0,.55);color:var(--text);font:12px var(--sans);outline:none}
+.ports.on{display:flex}
+.ports .po-head{flex:none;display:flex;align-items:center;padding:10px 10px 4px 12px}
+.ports .po-title{flex:1;font-size:13px;color:#f0f0f2}
+.ports .po-x{width:22px;height:22px;padding:0;border:0;border-radius:5px;background:none;color:var(--faint);font:14px var(--sans);line-height:20px}
+.ports .po-x:hover{background:#232327;color:var(--dim)}
+.ports .po-body{flex:1;min-height:0;overflow:auto;padding:0 12px 12px}
+.ports .po-sec{font-size:10.5px;letter-spacing:.5px;color:var(--faint);padding:12px 0 4px;text-transform:uppercase}
+.ports .po-row{display:flex;align-items:baseline;gap:8px;padding:3px 0;border-top:1px solid var(--line);white-space:nowrap}
+.ports .po-port{flex:none;min-width:44px;font:11.5px var(--mono);color:#f0f0f2;text-align:right}
+.ports .po-what{flex:none;max-width:140px;overflow:hidden;text-overflow:ellipsis;color:var(--text)}
+.ports .po-who{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--dim)}
+.ports .po-m{flex:none;max-width:190px;overflow:hidden;text-overflow:ellipsis;color:var(--faint);font-size:11px}
+.ports .po-none{padding:3px 0;color:var(--faint);font-size:11.5px}
+.ports .po-msg{padding:10px 0 2px;color:var(--dim)}
+.ports .po-why{color:var(--faint);font-size:11px;word-break:break-word}
