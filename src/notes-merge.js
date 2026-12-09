@@ -30,4 +30,3 @@
   if (typeof module === 'object' && module && module.exports) module.exports = api;
   else root.FlowNotesMerge = api;
 })(this);
-
