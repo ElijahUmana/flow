@@ -7,6 +7,9 @@
 .fterm .xterm .composition-view{background:#262626;color:#e8e8e8}
 
 .fterm.fterm-drop::after{content:"";position:absolute;inset:4px;border:1px dashed rgba(255,255,255,.2);border-radius:6px;pointer-events:none;z-index:3}
+.fterm-copy{position:absolute;right:10px;bottom:8px;z-index:4;max-width:calc(100% - 20px);padding:4px 7px;border-radius:6px;background:rgba(30,30,34,.94);border:1px solid #34343a;box-shadow:0 8px 24px rgba(0,0,0,.45);color:#b9b9be;font:11px/1.3 -apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Helvetica,Arial,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none}
+.fterm-copy[hidden]{display:none}
+.fterm-copy.failed{color:#ff6961}
 
 .fterm-mates{position:absolute;inset:0;pointer-events:none;z-index:2}
 .fterm-mate{position:absolute;display:flex;align-items:center;pointer-events:auto;cursor:grab;border-radius:4px;transition:background .15s}
@@ -27,7 +30,4 @@
 .fterm-n:empty{display:none}
 .fterm-find button{width:20px;height:20px;border:0;border-radius:5px;padding:0;background:none;color:#8d8d93;font:13px/20px -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;text-align:center;cursor:pointer}
 .fterm-find button:hover{background:rgba(255,255,255,.08);color:#fff}
-
-
-
 
