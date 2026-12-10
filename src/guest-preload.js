@@ -1276,4 +1276,3 @@ const dragDone = () => {
 window.addEventListener('dragenter', (e) => { if (e.isTrusted) dragAt = e.target; }, { capture: true, passive: true });
 window.addEventListener('dragleave', (e) => { if (e.isTrusted && e.target === dragAt) dragDone(); }, { capture: true, passive: true });
 window.addEventListener('drop', (e) => { if (e.isTrusted) dragDone(); }, { capture: true, passive: true });
-
