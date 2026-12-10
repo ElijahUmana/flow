@@ -425,3 +425,430 @@ function look(whole) {
     for (let it = items.next(); !it.done; it = items.next()) {
       if (scrollerX(it.value)) {
         hit = true;
+        break;
+      }
+      if (performance.now() > until) {
+        spent += performance.now() - start;
+        requestIdleCallback(step, { timeout: 1000 });
+        return;
+      }
+    }
+    spent += performance.now() - start;
+    walking = null;
+    nextAt = performance.now() + 100 * spent;
+    if (whole || hit) found = hit;
+    if (found) {
+      adds.disconnect();
+      added = [];
+      return;
+    }
+    soon();
+  };
+  requestIdleCallback(step, { timeout: 1000 });
+}
+window.addEventListener('load', () => look(true));
+window.addEventListener('resize', () => look(true));
+
+// nav gives each wheel gesture one owner, decided by its first 4 px of travel (nav.js take()), so a scroll that starts
+// vertical stays with the page even if it drifts sideways. Only what that needs is sent (a fast scroll is 60 to 120
+// wheels a second): every event until the gesture is decided, every mostly sideways one, and one per 100 ms to keep the
+// gesture open (nav ends it after 220 ms without one, by event time). The timeout reads defaultPrevented after the
+// page's own listeners have run.
+// A page can also scroll with its own code, which the event does not show: a Sheet's grid is a canvas, and its wheel
+// listener moves a scroller beside it without preventDefault. So a gesture whose wheels go on while something in the page
+// scrolls sideways is the page's (scroll events reach the document's capture listener from any element). On a page where
+// something can scroll sideways (found above) or has (moved), sideways wheels are held until that is known, each keeping
+// its own time; any other page sends them at once, so switching over it is as quick as ever. A busy page answers late,
+// and it is late to handle the wheel too: a real Sheet, from no CPU throttling to 6x, handled the first wheel 28 to
+// 1000 ms after it was made and answered 46 to 688 ms after that. So the hold is HOLD_MS plus how late the first held
+// wheel reached the page, at most HOLD_MAX_MS, and a scroll counts for a gesture until GAP_MS plus that lateness after
+// the page handled its last wheel (by the wheels' own times it would come too late).
+const GAP_MS = 220;
+const DECIDE_PX = 4;
+const KEEP_MS = 100;
+const HOLD_MS = 80;
+const HOLD_MAX_MS = 600;
+let gesture = null;   // { last, seen, late, travel, sent, used, open, held, timer }: event times in epoch ms; seen: when
+                      //   the page handled its last wheel (performance.now()), late: how long after it was made
+let moved = false;
+const lefts = new WeakMap();   // element -> its scrollLeft at its last scroll event
+const send = (m) => ipcRenderer.sendToHost('flow:wheel', m);
+function settle(g) {
+  clearTimeout(g.timer);
+  g.open = false;
+  for (const m of g.held.splice(0)) send({ ...m, used: g.used });
+}
+document.addEventListener('scroll', (e) => {
+  const el = e.target === document ? document.scrollingElement : e.target;
+  if (!el || el.nodeType !== 1) return;
+  const before = lefts.get(el);
+  const left = el.scrollLeft;
+  lefts.set(el, left);
+  if (before === undefined ? left === 0 : left === before) return;
+  moved = true;
+  const g = gesture;
+  if (!g || g.used || performance.now() - g.seen > GAP_MS + g.late) return;
+  g.used = true;
+  if (g.open) settle(g);
+}, { capture: true, passive: true });
+// A two-finger double tap on the trackpad (src/touch.js 'flow:double-tap'), then a swipe sideways over this page within
+// TURN_MS, goes back (the fingers move right) or forward (left), once, as Chrome's two-finger page swipe does; the
+// swipe is the page's, so the board does not move with it. A double tap that came while this page was being scrolled
+// (two quick flicks, not taps) does nothing.
+const TURN_MS = 1500;
+const SWIPE_SETTLE_MS = 600;  // a document this new takes no swipe yet (the last page's swipe is still coming in)
+let turnUntil = 0;
+let lastWheel = -Infinity;
+// Three or more fingers on the trackpad are the workspace's (src/touch.js 'flow:fingers'): while they are down this page
+// takes none of their wheels, so it neither scrolls nor zooms under a three- or four-finger move (owner, Nov 10: "four
+// finger swipes keep moving the windows themselves").
+const swallow = (e) => { if (e.isTrusted) { e.preventDefault(); e.stopImmediatePropagation(); } };
+let manyFingers = false;
+let manyTimer = 0;
+ipcRenderer.on('flow:fingers', (_event, on) => {
+  clearTimeout(manyTimer);
+  if (on) manyTimer = setTimeout(() => ipcRenderer.emit('flow:fingers', null, false), 1500);
+  if (!!on === manyFingers) return;
+  manyFingers = !!on;
+  if (manyFingers) window.addEventListener('wheel', swallow, { capture: true, passive: false });
+  else window.removeEventListener('wheel', swallow, { capture: true });
+});
+// Two fingers sideways over a page go back or forward as Chrome's history swiper does: a port of
+// chrome/browser/renderer_host/chrome_render_widget_host_view_mac_history_swiper.mm (read from chromium/src main, Nov 10
+// 2026; owner, Nov 10: "read Chrome's source and see how they handle it"). A touch of two fingers (src/touch.js
+// 'flow:touch' { n, x, y, inv }: x their travel to the right, y their total travel up and down, in parts of the trackpad's
+// width and height; inv: this Mac scrolls naturally) goes through Chrome's states:
+// - pending, until the page has shown what it did with the touch's first scroll. Chrome asks the renderer whether that
+//   first scroll was consumed; here, whether the page cancelled it (preventDefault: an image viewer moving a picture it
+//   zoomed itself, a map) or anything scrolled with it within two frames (a scroll box, this page pinched in, the page
+//   itself). Consumed: the touch is the page's to the end. Not consumed, and the page lets overscroll through sideways
+//   (overscroll-behavior-x, as Chrome's DidOverscroll), and the fingers have moved 0.001 sideways: on its next scroll
+//   it becomes
+// - potential: the arrow is shown at the side it would go (natural scrolling: fingers right go back), drawn by how far
+//   the fingers have gone sideways since they came down: full at SWIPE_FULL of the trackpad's width ('flow:swipe'
+//   { dir, p }); tracking once they have gone SWIPE_TRACK;
+// - cancelled for the rest of the touch, in any state, once the fingers have gone up or down more than twice as far as
+//   sideways, or further than 1.3 times sideways and over SWIPE_UP_LOWER of its height, or over SWIPE_UP of it;
+// - completed when they lift: back or forward if the arrow was full ('flow:swipe-end' { dir, go }), else nothing. A lift
+//   Flow did not hear (macOS took the trackpad) cancels.
+// Wheels with no two fingers down (momentum after a lift, a mouse) never start one while the trackpad stream runs. With
+// no stream, Chrome's touchless rule: the same first-scroll test, then mostly sideways, full at SWIPE_TOUCHLESS_PX of
+// scrolling, ended by a gap of GAP_MS. A touch that pinched is never one either. dir: -1 back, 1 forward, as ‹ and ›.
+const SWIPE_FULL = 0.08;          // Chrome's kHistorySwipeThreshold
+const SWIPE_TRACK = 0.01;         // kConsumeEventThreshold
+const SWIPE_MIN = 0.001;          // the least sideways travel that gives a direction
+const SWIPE_UP = 0.24;            // kCancelEventVerticalThreshold
+const SWIPE_UP_LOWER = 0.01;      // kCancelEventVerticalLowerThreshold
+const SWIPE_TOUCHLESS_PX = 200;   // kTouchlessHistorySwipeThreshold
+let fingers = 0;           // fingers on the trackpad, from the stream
+let touchKnown = false;    // the trackpad stream runs
+let deadTouch = false;     // this touch had three or more fingers: the workspace's until every finger is off
+let coastAt = -Infinity;   // the last momentum wheel after a lift (performance.now())
+let scrolledAt = -Infinity;   // when anything in this page last scrolled, the page pinched in included
+window.addEventListener('scroll', () => { scrolledAt = performance.now(); }, { capture: true, passive: true });
+if (window.visualViewport) visualViewport.addEventListener('scroll', () => { scrolledAt = performance.now(); }, { passive: true });
+// hs: the touch's swipe: { state ('pending' | 'potential' | 'tracking' | 'completed' | 'cancelled'), x, y, inv, first
+// ('' | 'waiting' | 'consumed' | 'free'), dir, sentP, pinched, touchless, tx, ty, at, timer, touch (main's id for it),
+// following (this page has asked main for its moves) }
+let hs = null;
+// where ‹ and › can go now (page.js): a swipe starts only toward one, as Chrome's swiper checks before it shows its arrow
+let navCan = { back: true, fwd: true };
+ipcRenderer.on('flow:nav-can', (_event, c) => { if (c) navCan = { back: !!c.back, fwd: !!c.fwd }; });
+ipcRenderer.sendToHost('flow:nav-can?');
+const canGo = (dir) => (dir < 0 ? navCan.back : navCan.fwd);
+const freshSwipe = (touchless, inv) => ({ state: 'pending', x: 0, y: 0, inv: !!inv, first: '', dir: 0, sentP: -1, pinched: false, touchless, tx: 0, ty: 0, at: performance.now(), timer: 0 });
+const shown = (s) => s && (s.state === 'potential' || s.state === 'tracking');
+function pathOf(e) {
+  const path = e.composedPath();
+  if (document.scrollingElement && !path.includes(document.scrollingElement)) path.push(document.scrollingElement);
+  return path;
+}
+// Chrome's DidOverscroll carries the overscroll-behavior of where the scroll ended; a scroll container on the way, or the
+// page itself, that keeps its overscroll (none, contain) keeps the swipe from starting
+function overscrollAllowed(path) {
+  for (const el of [...path, document.body, document.documentElement]) {
+    if (!el || el.nodeType !== 1) continue;
+    const cs = getComputedStyle(el);
+    if (cs.overscrollBehaviorX !== 'none' && cs.overscrollBehaviorX !== 'contain') continue;
+    if (el === document.documentElement || el === document.body || /^(auto|scroll|hidden|overlay)$/.test(cs.overflowX) || /^(auto|scroll|hidden|overlay)$/.test(cs.overflowY)) return false;
+  }
+  return true;
+}
+function swipeProgress(s) {
+  if (s.touchless) return (s.dir > 0 ? s.tx : -s.tx) / SWIPE_TOUCHLESS_PX;
+  return (s.x / SWIPE_FULL) * (s.dir > 0 ? 1 : -1) * (s.inv ? -1 : 1);
+}
+function tellSwipe(s) {
+  const p = Math.max(0, Math.min(1, Math.round(swipeProgress(s) * 100) / 100));
+  if (p === s.sentP) return;
+  s.sentP = p;
+  ipcRenderer.sendToHost('flow:swipe', { dir: s.dir, p });
+}
+// Chrome stops passing the touch's scrolls to the page once its swipe is tracking: main holds them back (flow:swipe-hold),
+// asked again every HOLD_AGAIN_MS while it tracks (a hold ends by itself 3 s after the last ask, and at the next gesture)
+const HOLD_AGAIN_MS = 500;
+function holdScrolls(s, on) {
+  if (on && performance.now() - (s.heldAt || -Infinity) < HOLD_AGAIN_MS) return;
+  s.heldAt = on ? performance.now() : 0;
+  ipcRenderer.send('flow:swipe-hold', on);
+}
+function cancelSwipe(s) {
+  if (!s || s.state === 'completed' || s.state === 'cancelled') return;
+  if (s.state === 'tracking') holdScrolls(s, false);
+  if (shown(s)) ipcRenderer.sendToHost('flow:swipe-end', { dir: s.dir, go: false });
+  s.state = 'cancelled';
+  clearTimeout(s.timer);
+}
+function completeSwipe(s) {
+  clearTimeout(s.timer);
+  if (!shown(s)) return;
+  ipcRenderer.sendToHost('flow:swipe-end', { dir: s.dir, go: swipeProgress(s) >= 1 });
+  s.state = 'completed';
+}
+// Chrome's shouldCancelHorizontalSwipeWithCurrentPoint
+function wentUpOrDown(s) {
+  const yd = s.y, xd = Math.abs(s.x);
+  return yd > 2 * xd || (yd * 1.3 > xd && yd > SWIPE_UP_LOWER) || yd > SWIPE_UP;
+}
+// Chrome's processTouchEventForHistorySwiping: false when nothing more is to be done with this touch
+function touchMoved(s) {
+  if (s.state === 'cancelled' || s.state === 'completed') return false;
+  if (wentUpOrDown(s)) { cancelSwipe(s); return false; }
+  if (s.state === 'pending') return false;
+  if (s.state === 'potential' && Math.abs(s.x) > SWIPE_TRACK) s.state = 'tracking';
+  if (s.state === 'tracking') holdScrolls(s, true);
+  tellSwipe(s);
+  return true;
+}
+// The first scroll of the touch: consumed if the page cancelled it or anything scrolled with it within two frames (three
+// for a wheel in an iframe, whose scrolls come through Flow's window).
+function firstScroll(s, cancelled, path, at, frames = 2) {
+  if (s.first === 'consumed' || s.first === 'free') return;
+  if (cancelled) { s.first = 'consumed'; return; }
+  if (s.first === 'waiting') return;
+  s.first = 'waiting';
+  const verdict = (n) => requestAnimationFrame(() => {
+    if (n > 1) { verdict(n - 1); return; }
+    if (s.first !== 'waiting') return;
+    s.first = scrolledAt >= at || !overscrollAllowed(path) ? 'consumed' : 'free';
+  });
+  verdict(frames);
+}
+// An iframe's wheels and scrolls (its own preload, through page.js): the same swipe as the page's own.
+ipcRenderer.on('flow:sub-scrolled', () => { scrolledAt = performance.now(); });
+ipcRenderer.on('flow:sub-wheel', (_event, a) => {
+  if (!a) return;
+  if (a.pinch) { pinchedTouch(); return; }
+  if (manyFingers) return;
+  swipeWheel([], +a.dx || 0, +a.dy || 0, !!a.cancelled || !!a.keep, performance.now(), 3);
+});
+ipcRenderer.on('flow:touch', (_event, m) => {
+  const n = Math.max(0, Math.round(+(m && m.n) || 0)), was = fingers;
+  touchKnown = true;
+  fingers = n;
+  const at = (s) => { if (Number.isFinite(+m.x)) s.x = +m.x; if (Number.isFinite(+m.y)) s.y = +m.y; };
+  if (n >= 3) { deadTouch = true; cancelSwipe(hs); return; }
+  if (n === 0) deadTouch = false;
+  if (n === 2 && was < 2) {
+    cancelSwipe(hs);
+    hs = deadTouch ? null : freshSwipe(false, m.inv);
+    if (hs) hs.touch = m.touch;
+    coastAt = -Infinity;
+  } else if (n === 2 && hs && !hs.touchless) {
+    at(hs);
+    touchMoved(hs);
+  } else if (n < 2 && was >= 2) {
+    coastAt = performance.now();
+    const s = hs;
+    if (s && !s.touchless) {
+      at(s);
+      if (m.cancelled) cancelSwipe(s);
+      else if (touchMoved(s)) completeSwipe(s);
+    }
+  }
+});
+// The touch's moves before this page followed it (followTouch in src/touch.js), in order: its swipe sees every point.
+ipcRenderer.on('flow:touch-trail', (_event, trail) => {
+  if (!hs || hs.touchless || fingers !== 2 || !Array.isArray(trail)) return;
+  for (const m of trail) {
+    if (Number.isFinite(+m.x)) hs.x = +m.x;
+    if (Number.isFinite(+m.y)) hs.y = +m.y;
+    touchMoved(hs);
+  }
+});
+// A page that has just loaded learns whether the trackpad stream runs: the momentum of the swipe that brought it here
+// must not start a swipe of its own
+ipcRenderer.invoke('flow:touch-state').then((st) => { if (st && st.known) { touchKnown = true; fingers = Math.max(fingers, st.n || 0); if (!fingers) coastAt = performance.now(); } }, () => {});
+// A touch that pinched is the page's or the space's, never a swipe between pages.
+function pinchedTouch() {
+  if (!hs) return;
+  hs.pinched = true;
+  if (shown(hs)) cancelSwipe(hs);
+}
+// One wheel, after its dispatch (setTimeout: cancelled tells whether the page took it; path taken during it, at its
+// dispatch time). Chrome's handleScrollWheelEvent. Returns whether the wheel is part of a swipe.
+function swipeWheel(path, dx, dy, cancelled, at, frames) {
+  const now = performance.now();
+  if (fingers < 2) {
+    // momentum after a lift (each within GAP_MS of the last) or a mouse: never, while the trackpad stream runs
+    if (touchKnown) {
+      if (now - coastAt <= GAP_MS) coastAt = now;
+      return false;
+    }
+    if (!hs || !hs.touchless || now - hs.at > GAP_MS) {
+      if (hs && hs.touchless) completeSwipe(hs);
+      hs = freshSwipe(true, false);
+    }
+  } else if (!hs || hs.touchless) {
+    return false;   // the touch began before this page heard of it, or had three fingers
+  }
+  const s = hs;
+  s.at = now;
+  if (s.state === 'cancelled' || s.state === 'completed') return false;
+  // the touch scrolls this page: from now on main sends it the fingers' moves (only it can make the touch a swipe)
+  if (!s.touchless && !s.following) {
+    s.following = true;
+    ipcRenderer.send('flow:touch-follow', s.touch);
+  }
+  firstScroll(s, cancelled, path, at, frames);
+  if (s.touchless) {
+    const k = window.visualViewport && visualViewport.scale > 1 ? visualViewport.scale : 1;
+    s.tx += dx * k;
+    s.ty += dy * k;
+    clearTimeout(s.timer);
+    s.timer = setTimeout(() => { if (hs === s) completeSwipe(s); }, GAP_MS);
+  }
+  if (s.state !== 'pending') {
+    if (s.touchless) {
+      if (Math.abs(s.ty) > Math.abs(s.tx) * 1.5 && Math.abs(s.ty) > 30) { cancelSwipe(s); return false; }
+      tellSwipe(s);
+    }
+    return shown(s);
+  }
+  if (s.first !== 'free' || s.pinched) return false;
+  if (s.touchless) {
+    // a page just opened by a swipe gets the last of its wheels: never a new one
+    if (now < SWIPE_SETTLE_MS || Math.abs(s.tx) <= Math.abs(s.ty) || !canGo(dx > 0 ? 1 : -1)) return false;
+    s.dir = dx > 0 ? 1 : -1;
+    s.state = 'tracking';
+    tellSwipe(s);
+    return true;
+  }
+  if (Math.abs(s.x) < SWIPE_MIN) return false;
+  const dir = (s.x > 0) !== s.inv ? 1 : -1;
+  if (!canGo(dir)) return false;
+  s.dir = dir;
+  s.state = 'potential';
+  tellSwipe(s);
+  return true;
+}
+ipcRenderer.on('flow:double-tap', (_event, { t }) => {
+  if (Number.isFinite(t) && t - lastWheel > 2 * GAP_MS) turnUntil = t + TURN_MS;
+});
+window.addEventListener('wheel', (e) => {
+  if (e.ctrlKey && e.isTrusted) pinchedTouch();
+  if (e.ctrlKey || !e.isTrusted || manyFingers) return;
+  const t = performance.timeOrigin + e.timeStamp;
+  lastWheel = t;
+  const k = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerWidth : 1;
+  const dx = e.deltaX * k;
+  const dy = e.deltaY * k;
+  if (!gesture || t - gesture.last > GAP_MS) gesture = { last: t, seen: 0, late: 0, travel: 0, sent: -Infinity, used: false, open: true, held: [], timer: 0, turn: t <= turnUntil };
+  if (gesture.turn && gesture.travel + Math.abs(dx) + Math.abs(dy) >= DECIDE_PX && Math.abs(dx) > Math.abs(dy)) {
+    gesture.turn = false;
+    turnUntil = 0;
+    gesture.used = true;
+    if (dx < 0) history.back();
+    else history.forward();
+    // that was this touch's going back or forward: it is not a swipe between pages as well
+    if (hs) cancelSwipe(hs);
+  }
+  const swPath = pathOf(e), swG = gesture, swAt = performance.now();
+  setTimeout(() => { if (swipeWheel(swPath, dx, dy, e.defaultPrevented, swAt)) swG.used = true; }, 0);
+  gesture.last = Math.max(gesture.last, t);
+  gesture.seen = performance.now();
+  const late = Math.max(0, performance.timeOrigin + gesture.seen - t);
+  gesture.late = late;
+  const deciding = gesture.travel < DECIDE_PX;
+  gesture.travel += Math.abs(dx) + Math.abs(dy);
+  const sideways = Math.abs(dx) > Math.abs(dy);
+  if (!deciding && !sideways && t - gesture.sent < KEEP_MS) return;
+  gesture.sent = t;
+  let could = false;
+  if (sideways) {
+    const path = e.composedPath();
+    if (document.scrollingElement && !path.includes(document.scrollingElement)) path.push(document.scrollingElement);
+    could = scrollsX(path, dx > 0 ? 1 : -1);
+  }
+  const g = gesture;
+  setTimeout(() => {
+    if (could || e.defaultPrevented) g.used = true;
+    if (g.open && !g.used && (g.held.length || (sideways && (found || moved)))) {
+      g.held.push({ dx, dy, t });
+      if (!g.timer) g.timer = setTimeout(() => settle(g), Math.min(HOLD_MAX_MS, HOLD_MS + late));
+      return;
+    }
+    if (g.open) settle(g);
+    send({ dx, dy, t, used: g.used });
+  }, 0);
+}, { capture: true, passive: true });
+
+// Marks: sentences the owner quoted in this page's note, painted with the CSS Custom Highlight API, so the site's DOM
+// never changes (page.js asks, notes.js decides what). From the host: 'flow:marks' [{ text }], the whole set ([] clears),
+// and 'flow:find-quote' { id, text }. To the host: 'flow:mark-hover' { text, x, y, w, h } or null (CSS px in this page's
+// viewport), 'flow:mark-click' { text }, 'flow:find-quote' { id, found }. A quote is matched with all whitespace ignored
+// (a quote can span elements and lines), its first occurrence only; one that is not on the page is skipped, and for 15 s
+// after the marks arrive one is still looked for in what the page adds or changes (only there, so a busy page stays
+// cheap).
+const MARK = 'flow-mark';
+const FLASH = 'flow-mark-flash';
+const SKIP = /^(SCRIPT|STYLE|NOSCRIPT|TEXTAREA|TEMPLATE)$/;
+let wanted = [];          // the quotes the host asked for
+let marks = [];           // [{ text, range }] found on this page
+let styled = false;
+let watcher = null;
+let watchUntil = 0;
+let rescan = 0;
+let changed = new Set();  // nodes the page added or changed since the last look
+let hovered = null;
+
+function markStyle() {
+  if (styled) return;
+  styled = true;
+  webFrame.insertCSS(`::highlight(${MARK}){background-color:rgba(255,213,74,.5)}::highlight(${FLASH}){background-color:rgba(255,170,0,.85)}`);
+}
+
+// The text under root without whitespace, kept as runs: each run of non-space characters remembers its text node and
+// where it starts there, so a match maps back to the page.
+function textMap(root) {
+  const nodes = [];
+  const runStart = [];
+  const runNode = [];
+  const runOff = [];
+  const parts = [];
+  let length = 0;
+  if (root) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode: (n) => (n.parentNode && SKIP.test(n.parentNode.nodeName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+    });
+    const run = /\S+/g;
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const d = n.data;
+      let k = -1;
+      run.lastIndex = 0;
+      for (let m = run.exec(d); m; m = run.exec(d)) {
+        if (k < 0) {
+          k = nodes.length;
+          nodes.push(n);
+        }
+        runStart.push(length);
+        runNode.push(k);
+        runOff.push(m.index);
+        parts.push(m[0]);
+        length += m[0].length;
+      }
+    }
+  }
+  const text = parts.join('');
+  const lower = text.toLowerCase();
+  return { text, lower: lower.length === text.length ? lower : '', nodes, runStart, runNode, runOff };
