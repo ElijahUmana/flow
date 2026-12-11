@@ -134,4 +134,3 @@
 .pgv.bare{margin:0}
 .ptghost{position:fixed;z-index:1000;max-width:200px;padding:3px 9px;border-radius:6px;background:#1c1c20;color:#e6e6ea;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none;box-shadow:0 6px 18px rgba(0,0,0,.45)}
 body.ptabdrag webview{pointer-events:none}
-
