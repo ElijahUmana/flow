@@ -22,6 +22,9 @@
 ::highlight(fnote-done){color:#6e6e74;text-decoration:line-through}
 ::highlight(fnote-quote){color:#a9a9b0}
 ::highlight(fnote-link){color:#8fb4ff;text-decoration:underline;text-decoration-color:rgba(143,180,255,.45)}
+/* a line Ask took the owner to: lit, then fading, over 2 s */
+.fnote-lit{position:absolute;left:0;right:0;border-radius:4px;pointer-events:none;background:rgba(255,206,92,.2);box-shadow:inset 2px 0 0 rgba(255,206,92,.85);animation:fnote-lit 2s ease-out forwards}
+@keyframes fnote-lit{0%{opacity:0}8%{opacity:1}70%{opacity:1}100%{opacity:0}}
 
 /* The ✎ pane: one side panel for the note of any window (agent, team, page), closed by default. The note fills it,
    so a click anywhere in it lands in the note. */
@@ -37,7 +40,7 @@
 /* A note window: its editable title (shown once; the title bar stays empty) stays put and the body scrolls under it. */
 .nd{flex:1;display:flex;flex-direction:column;min-height:0;padding:16px 20px;overflow:hidden;background:#141416}
 .ntitle{flex:none;font-size:19px;font-weight:700;color:#f0f0f2;margin-bottom:8px}
-.nbody{font-size:13px;line-height:1.65;color:#d9d9dd}
+.nbody{font-size:13px;line-height:1.65;color:#d9d9dd;max-width:720px}
 
 /* ✎ in a title bar is bright when that window's note has something in it: the one sign a page has notes. */
 .tb button.act.on{color:#d9d9dd}
@@ -58,7 +61,4 @@
 .fnote-x .fx-open::before{content:"↗"}
 .fnote-x .fx-open:hover{color:#e6e6ea}
 .fnote-x.l2 .fx-live{position:relative;display:flex;flex-direction:column;height:340px;margin-top:8px;border-radius:6px;overflow:hidden}
-
-
-
 
