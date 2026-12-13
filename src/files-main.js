@@ -743,4 +743,3 @@ function serveOn(ses) {
 }
 
 module.exports = { init, privileges, serveOn, list, exist, watch, open, reveal, compare, kindOf, respond, urlOf, vmUrlOf, SCHEME };
-
