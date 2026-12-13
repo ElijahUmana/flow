@@ -247,3 +247,252 @@ async function readHead(file) {
     const buf = Buffer.alloc(8192);
     const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
     return buf.subarray(0, bytesRead);
+  } finally {
+    await fh.close();
+  }
+}
+
+async function looksLikeText(file) {
+  const head = await readHead(file);
+  return !head.includes(0) && isUtf8(head);
+}
+
+/* An html file that names no charset (no byte order mark, no <meta charset> in its first 1024 bytes, where browsers
+   look) is read as UTF-8 when it starts as valid UTF-8, as Chrome reads a local file; one that names its own keeps it. */
+async function undeclaredUtf8(file) {
+  const head = await readHead(file);
+  if ((head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf) || (head[0] === 0xfe && head[1] === 0xff) || (head[0] === 0xff && head[1] === 0xfe)) return false;
+  if (/<meta[^>]+charset\s*=/i.test(head.subarray(0, 1024).toString('latin1'))) return false;
+  return isUtf8(head);
+}
+
+/* Valid UTF-8, allowing a character cut off at the end of the 8 KB read. */
+function isUtf8(b) {
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(b, { stream: true });
+    return true;
+  } catch (e) {
+    if (e instanceof TypeError) return false;
+    throw e;
+  }
+}
+
+/* 'pdf' | 'image' | 'html' | 'text' (shown in Flow) or 'other' (the Mac's app). */
+async function kindOf(file, size) {
+  const type = TYPES[path.extname(file).slice(1).toLowerCase()];
+  if (type === 'application/pdf') return 'pdf';
+  if (type && type.startsWith('image/')) return 'image';
+  if (size > MAX_SHOWN) return 'other';
+  if (type === 'text/html') return 'html';
+  if (!(await looksLikeText(file))) return 'other';
+  return MD_RE.test(file) && size <= MAX_MD ? 'md' : 'text';
+}
+
+/* ---------- signed addresses ---------- */
+/* Every flow-file: address carries an HMAC of the file it names, made with a key only main holds, so a web page can
+   neither make one up nor include, frame or open a file with it. The key is kept in userData: a tab or a saved page
+   showing a file comes back after a restart. No webRequest listener is needed, which would slow every page's requests. */
+let key = null;
+function secret() {
+  if (key) return key;
+  const file = path.join(app.getPath('userData'), 'flow-file.key');
+  try {
+    const k = fs.readFileSync(file);
+    if (k.length === 32) return (key = k);
+    console.warn(`[flow] files: ${file} is not a 32-byte key, so a new one is made and file pages open from the sidebar again`);
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  const k = crypto.randomBytes(32);
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, k, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+  return (key = k);
+}
+const canon = (p) => '/' + p.split('/').filter(Boolean).join('/');
+const sign = (what) => crypto.createHmac('sha256', secret()).update(what).digest('base64url').slice(0, 22);
+const same = (a, b) => typeof a === 'string' && a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+const encoded = (p) => p.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+/* An .html file's address is signed for its folder, so a report's styles, scripts, pages and subfolders load with it;
+   nothing above that folder does. */
+const dirOf = (p) => path.posix.dirname(canon(p));
+const urlOf = (file) => `${SCHEME}://mac/${sign(HTML_RE.test(file) ? `macdir\0${dirOf(file)}` : `mac\0${canon(file)}`)}/${encoded(file)}`;
+/* A file the owner dropped on Flow from Finder opens wherever it is: its address is signed as that grant, for that file
+   alone (an .html one too, so nothing beside it loads with it). */
+const dropUrlOf = (file) => `${SCHEME}://mac/${sign(`drop\0${canon(file)}`)}/${encoded(file)}`;
+/* A VM file's address, made for the VM module: flow-file://vm/<signature>/<host>/<absolute path>. */
+const vmUrlOf = (host, p) => `${SCHEME}://vm/${sign(HTML_RE.test(p) ? `vmdir\0${host}\0${dirOf(p)}` : `vm\0${host}\0${canon(p)}`)}/${encodeURIComponent(host)}/${encoded(p)}`;
+
+/* What a signed address names: { file } on this Mac (dropped: true for one the owner dropped), { host, p } on the VM,
+   with scope: the folder it was signed for when it is a report's (under that folder), or null when this Flow did not
+   sign it or it does not decode. */
+function named(u) {
+  let parts;
+  try {
+    parts = u.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+  } catch (e) {
+    if (e instanceof URIError) return null;
+    throw e;
+  }
+  const sig = parts.shift();
+  if (u.host === 'mac') {
+    const file = canon(parts.join('/'));
+    if (same(sig, sign(`mac\0${file}`))) return { file };
+    if (same(sig, sign(`drop\0${file}`))) return { file, dropped: true };
+    const scope = scopeOf(sig, file, (d) => `macdir\0${d}`);
+    return scope ? { file, scope } : null;
+  }
+  if (u.host === 'vm' && parts.length > 1) {
+    const host = parts.shift();
+    const p = canon(parts.join('/'));
+    if (same(sig, sign(`vm\0${host}\0${p}`))) return { host, p };
+    const scope = scopeOf(sig, p, (d) => `vmdir\0${host}\0${d}`);
+    return scope ? { host, p, scope } : null;
+  }
+  return null;
+}
+
+/* The folder of p's that sig was made for, if any (never / itself). */
+function scopeOf(sig, p, what) {
+  for (let d = path.posix.dirname(p); d !== '/'; d = path.posix.dirname(d)) if (same(sig, sign(what(d)))) return d;
+  return null;
+}
+
+/* { url } to open as a page, { app: true } when the Mac's app opened it, or { error }. */
+/* how: 'dropped' when the owner dropped the file on Flow from Finder, which opens it wherever it is. */
+async function open(host, file, how) {
+  if (host) return vm ? vm.open(host, file, vmFolders(host)) : { error: 'files on the VM are not set up' };
+  const dropped = how === 'dropped' && absolute(file);
+  if (!dropped && !shown(file)) return { error: 'not in a workspace folder' };
+  let st;
+  try {
+    st = await fs.promises.stat(file);
+  } catch (e) {
+    return { error: reason(e) };
+  }
+  if (st.isDirectory()) {
+    if (!PACKAGE_RE.test(file)) return { error: 'a folder' };
+  } else if (!st.isFile()) {
+    return { error: 'not a file' };
+  } else if ((await kindOf(file, st.size)) !== 'other') {
+    return { url: dropped ? dropUrlOf(file) : urlOf(file) };
+  }
+  const err = await shell.openPath(file);
+  return err ? { error: err } : { app: true };
+}
+
+function reveal(file) {
+  if (!shown(file)) {
+    console.warn(`[flow] files: refused to show ${file} in Finder: not in a workspace folder`);
+    return;
+  }
+  shell.showItemInFolder(file);
+}
+
+/* ---------- the flow-file: scheme on the pages' session ---------- */
+const privileges = { scheme: SCHEME, privileges: { standard: true, secure: true, stream: true } };
+
+// Every answer is used only as the type it says: a text file never loads as a script or a style sheet.
+const STRICT = { 'x-content-type-options': 'nosniff' };
+const SCOPE_HEADER = 'x-flow-scope';
+const plain = (status, text) => new Response(text, { status, headers: { 'content-type': 'text/plain; charset=utf-8', 'content-security-policy': TEXT_CSP, ...STRICT } });
+
+/* A report page's policy: its inline code, and scripts, styles, images, fonts and media from under its own folder's
+   address; nothing from the network, no fetch, no frames, no workers, no forms. */
+function scopedCsp(origin) {
+  const base = origin.host
+    ? `${SCHEME}://vm/${sign(`vmdir\0${origin.host}\0${origin.scope}`)}/${encodeURIComponent(origin.host)}/${encoded(origin.scope)}/`
+    : `${SCHEME}://mac/${sign(`macdir\0${origin.scope}`)}/${encoded(origin.scope)}/`;
+  return `default-src 'none'; script-src 'unsafe-inline' ${base}; style-src 'unsafe-inline' ${base}; img-src data: blob: ${base}; `
+    + `font-src data: ${base}; media-src data: blob: ${base}; worker-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; `
+    + 'sandbox allow-scripts allow-same-origin';
+}
+
+/* A report page leaves its flow-file: pages only when the owner clicks a link or presses a key in it, so a script there
+   cannot send the page, or anything it shows, to the network; the sandbox above already stops its popups, forms and
+   downloads. (WebRTC, which no page policy covers, is cut off by main.js for flow-file: html pages.) */
+let guarding = false;
+const OWNER_MS = 1000;
+const ownerAt = new WeakMap();   // webContents -> when the owner last pressed the mouse or a key in it
+function guardReports(wc) {
+  wc.on('before-mouse-event', (_event, m) => { if (m.type === 'mouseDown') ownerAt.set(wc, Date.now()); });
+  wc.on('before-input-event', (_event, i) => { if (i.type === 'keyDown') ownerAt.set(wc, Date.now()); });
+  wc.on('will-navigate', (event) => {
+    const from = wc.getURL();
+    if (!from.startsWith(`${SCHEME}:`) || event.url.startsWith(`${SCHEME}:`) || !URL.canParse(from)) return;
+    const n = named(new URL(from));
+    if (!n || !n.scope || Date.now() - (ownerAt.get(wc) || 0) < OWNER_MS) return;
+    event.preventDefault();
+    console.warn(`[flow] files: a report page went for ${event.url.slice(0, 120)} with no click or key from the owner; it stays`);
+  });
+}
+const escHTML = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+/* A text or code file as a page titled with its name, read as a .md is: the same dark page and colors, in the .md's
+   code font. */
+const TEXT_STYLE = ':root{color-scheme:dark}html{background:#0f0f11;color:#d9d9dd}body{margin:0;padding:16px 20px 48px}'
+  + 'pre{margin:0;white-space:pre-wrap;word-wrap:break-word;font:12px/1.55 "SF Mono",ui-monospace,Menlo,Monaco,Consolas,monospace}'
+  + '::selection{background:#4a3f66}';
+function textPage(file, text) {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${escHTML(path.basename(file))}</title>`
+    + `<style>${TEXT_STYLE}</style></head>`
+    + `<body><pre>${escHTML(text)}</pre></body></html>`;
+}
+
+/* A VM file goes to the VM module as flow-file://vm/<host>/<path>, its signature checked and taken off. */
+async function serve(req) {
+  const n = named(new URL(req.url));
+  if (!n) {
+    console.warn(`[flow] files: refused ${req.url}: not an address this Flow made`);
+    return plain(403, 'refused');
+  }
+  if (n.host) return vm ? vm.serve(new Request(`${SCHEME}://vm/${encodeURIComponent(n.host)}/${encoded(n.p)}`, n.scope ? { headers: { [SCOPE_HEADER]: n.scope } } : undefined), vmFolders(n.host)) : plain(404, 'not there');
+  const { file } = n;
+  if (!n.dropped && !shown(file)) return plain(403, 'not in a workspace folder');
+  let st;
+  try {
+    st = await fs.promises.stat(file);
+  } catch (e) {
+    return plain(e.code === 'ENOENT' ? 404 : 403, reason(e));
+  }
+  if (!st.isFile()) return plain(404, 'not a file');
+  return respond(file, st, n.scope ? { host: null, path: file, scope: n.scope } : undefined);
+}
+
+/* A local file as a page (a Mac file, or the VM module's copy of a VM file): its own type for a pdf, an image or html,
+   a text page for text, a .md rendered, refused for anything else. origin: where the file is ({ host, path }; a VM
+   copy's links resolve on the VM), this Mac's path by default; origin.scope: the report folder the page was asked for
+   under, if any. */
+async function respond(file, st, origin) {
+  if (origin && origin.host) {
+    const k = `${origin.host}\0${origin.path}`;
+    vmSizes.delete(k);
+    vmSizes.set(k, st.size);
+    if (vmSizes.size > VM_SIZES) vmSizes.delete(vmSizes.keys().next().value);
+  }
+  const scope = origin && origin.scope;
+  const raw = scope && SCOPED_TYPES[path.extname(file).slice(1).toLowerCase()];
+  if (raw) return new Response(Readable.toWeb(fs.createReadStream(file)), { headers: { 'content-type': raw, 'content-length': String(st.size), ...STRICT } });
+  const kind = await kindOf(file, st.size);
+  if (kind === 'other') return plain(415, 'flow does not show this kind of file');
+  if (kind === 'md') {
+    const text = await fs.promises.readFile(file, 'utf8');
+    const html = markdown.render(text, mdRules(origin || { host: null, path: file }));
+    return new Response(mdPage(file, html), { headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': MD_CSP, ...STRICT } });
+  }
+  if (kind === 'text') {
+    const text = await fs.promises.readFile(file, 'utf8');
+    return new Response(textPage(file, text), { headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': TEXT_CSP, ...STRICT } });
+  }
+  const headers = { 'content-type': TYPES[path.extname(file).slice(1).toLowerCase()], 'content-length': String(st.size), ...STRICT };
+  if (kind === 'html') {
+    headers['content-security-policy'] = scope ? scopedCsp(origin) : HTML_CSP;
+    headers['referrer-policy'] = 'no-referrer';
+    headers['x-dns-prefetch-control'] = 'off';
+    if (await undeclaredUtf8(file)) headers['content-type'] = 'text/html; charset=utf-8';
+  }
+  if (headers['content-type'] === 'image/svg+xml') headers['content-security-policy'] = "default-src 'none'; style-src 'unsafe-inline'; img-src data:";
+  return new Response(Readable.toWeb(fs.createReadStream(file)), { headers });
+}
+
+/* ---------- a .md as the owner reads it: rendered in the look of a Flow note, and live while it shows ---------- */
