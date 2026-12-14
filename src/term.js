@@ -507,3 +507,512 @@
         if (e.type === 'keydown') { e.preventDefault(); copy(); }
         return false;
       }
+      return true;
+    }
+
+    function showCopy(text, failed = false) {
+      if (state === 'disposed') return;
+      clearTimeout(copyTimer);
+      copyLabel.textContent = text;
+      copyLabel.classList.toggle('failed', failed);
+      copyLabel.hidden = false;
+      copyTimer = setTimeout(() => { copyLabel.hidden = true; }, 1200);
+    }
+
+    /* Chromium refuses navigator.clipboard while the page is not focused, and a program's copy comes after the release,
+       from a VM after a round trip: by then the owner may be in another app, a page or a pop-out. Main writes those. */
+    function writeClipboard(text, fromProgram = false) {
+      if (!text) return;
+      (document.hasFocus() ? navigator.clipboard.writeText(text) : window.flow.writeClipboardText(text)).catch((err) => {
+        const reason = String((err && err.message) || err);
+        console.error(`FlowTerm: ${fromProgram ? `OSC 52 copy from ${id}` : 'clipboard write'} failed`, err);
+        showCopy(`could not copy: ${reason}`, true);
+      });
+    }
+
+    function copy() {
+      clearTimeout(selectionTimer);
+      selectionTimer = 0;
+      writeClipboard(selected());
+    }
+
+    function copySelection() {
+      clearTimeout(selectionTimer);
+      selectionTimer = setTimeout(() => {
+        selectionTimer = 0;
+        if (term && term.hasSelection()) copy();
+      }, 0);
+    }
+
+    /* Claude Code owns plain mouse input while it has mouse tracking on. Every other pane uses Flow's selection, also
+       while its program tracks the mouse. Option always selects in Flow. A click that made no selection is replayed to
+       tmux, and a pane border keeps tmux's original event. */
+    const ours = new WeakSet();
+    let pressed = null, deferred = null, presses = 0, force, inPane = null;
+    function forceKey() {
+      if (force === undefined) {
+        const svc = term._core._selectionService;
+        force = ['altKey', 'shiftKey'].find((k) => svc.shouldForceSelection({ [k]: true }) && !svc.shouldColumnSelect({ [k]: true })) || null;
+        if (!force) console.error(`FlowTerm: xterm has no force-selection key for ${id}`);
+      }
+      return force;
+    }
+    let split = [], splitAsk = null, splitQueued = null, splitAsked = 0, splitErr = '';
+    function requestSplit() {
+      splitAsked = Date.now();
+      const request = window.flow.term.panes(id, o.host ? { host: o.host, attach: o.attach } : undefined).then((list) => {
+        split = Array.isArray(list) ? list : [];
+        splitErr = '';
+      }, (err) => {
+        const msg = String((err && err.message) || err);
+        if (msg !== splitErr) console.error(`FlowTerm: flow.term.panes failed for ${id}`, err);
+        splitErr = msg;
+      }).finally(() => {
+        if (splitAsk === request) splitAsk = null;
+      });
+      splitAsk = request;
+      return request;
+    }
+    function askSplit(now) {
+      if (paneTimer || o.panesFrom === 'app' || state !== 'open') return null;
+      if (splitAsk) {
+        if (now === true && !splitQueued) {
+          splitQueued = splitAsk.then(requestSplit).finally(() => { splitQueued = null; });
+        }
+        return splitQueued || splitAsk;
+      }
+      if (now !== true && Date.now() - splitAsked < 2000) return null;
+      return requestSplit();
+    }
+    const paneList = () => (paneTimer || o.panesFrom === 'app' ? panes : split);
+    const mouseEv = (type, p, init) => new MouseEvent(type, { bubbles: true, cancelable: true, view: window, button: 0,
+      detail: p.detail, clientX: p.x, clientY: p.y, screenX: p.sx, screenY: p.sy, ...init });
+    function cellAt(x, y) {
+      const r = term.element.querySelector('.xterm-screen').getBoundingClientRect();
+      const col = Math.min(term.cols - 1, Math.max(0, Math.floor(((x - r.left) * term.cols) / r.width)));
+      const row = Math.min(term.rows - 1, Math.max(0, Math.floor(((y - r.top) * term.rows) / r.height)));
+      return (row + term.buffer.active.viewportY) * term.cols + col;
+    }
+    const selectCells = (from, to) => term.select(from % term.cols, Math.floor(from / term.cols), to - from);
+    function paneAt(cell) {
+      const list = paneList();
+      if (!list.length) return null;
+      const x = cell % term.cols, y = Math.floor(cell / term.cols) - term.buffer.active.viewportY;
+      return list.find((p) => x >= p.left && x < p.left + p.width && y >= p.top && y < p.top + p.height);
+    }
+    const programOwnsMouse = (pane) => !!(pane && pane.claude && (pane.mouseAny || pane.mouseButton || pane.mouseStandard));
+    function clampTo(p, cell) {
+      const top = p.top + term.buffer.active.viewportY;
+      const x = Math.min(p.left + p.width - 1, Math.max(p.left, cell % term.cols));
+      const y = Math.min(top + p.height - 1, Math.max(top, Math.floor(cell / term.cols)));
+      return y * term.cols + x;
+    }
+    function clip() {
+      const selectionLayer = term.element.querySelector('.xterm-selection');
+      if (!selectionLayer) return;
+      if (!inPane) {
+        selectionLayer.style.clipPath = '';
+        return;
+      }
+      const { width: w, height: h } = term._core._renderService.dimensions.css.cell;
+      const l = inPane.left * w, t = inPane.top * h, r = (inPane.left + inPane.width) * w, b = (inPane.top + inPane.height) * h;
+      selectionLayer.style.clipPath = `polygon(${l}px ${t}px, ${r}px ${t}px, ${r}px ${b}px, ${l}px ${b}px)`;
+    }
+    const cleanSelection = (text) => String(text || '').split('\n').map((line) => line.replace(/[ \t\u00a0]+$/, '')).join('\n');
+    function selected() {
+      if (!inPane) return cleanSelection(term.getSelection());
+      const pos = term.getSelectionPosition();
+      if (!pos) return '';
+      const buf = term.buffer.active, left = inPane.left, right = inPane.left + inPane.width;
+      const top = inPane.top + buf.viewportY, bottom = top + inPane.height - 1, lines = [];
+      let previousTo = -1;
+      for (let y = Math.max(pos.start.y, top); y <= Math.min(pos.end.y, bottom); y++) {
+        if (y === pos.end.y && pos.end.x === 0 && y > pos.start.y) break;
+        const from = y === pos.start.y ? Math.max(pos.start.x, left) : left;
+        const to = y === pos.end.y ? Math.min(pos.end.x, right) : right;
+        const line = buf.getLine(y);
+        if (!line || to <= from) continue;
+        const text = line.translateToString(false, from, to);
+        if (lines.length && from === left && previousTo === right && line.isWrapped) lines[lines.length - 1] += text;
+        else lines.push(text);
+        previousTo = to;
+      }
+      return cleanSelection(lines.join('\n'));
+    }
+    function selectShown() {
+      if (!term) return;
+      const pick = () => {
+        const list = paneList();
+        inPane = list.length > 1 ? list.find((p) => p.active) || null : null;
+        const y = term.buffer.active.viewportY;
+        if (inPane) selectCells((y + inPane.top) * term.cols + inPane.left, (y + inPane.top + inPane.height - 1) * term.cols + inPane.left + inPane.width);
+        else selectCells(y * term.cols, (y + term.rows) * term.cols);
+        clip();
+        return JSON.stringify(inPane && [inPane.left, inPane.top, inPane.width, inPane.height]);
+      };
+      const was = pick(), n = presses;
+      Promise.resolve(askSplit(true)).then(() => {
+        if (!term || n !== presses || !term.hasSelection()) return;
+        if (!(paneTimer || o.panesFrom === 'app')) {
+          const list = split;
+          const now = list.length > 1 ? list.find((p) => p.active) || null : null;
+          if (JSON.stringify(now && [now.left, now.top, now.width, now.height]) !== was) pick();
+        }
+        copySelection();
+      });
+    }
+    function extendTo(e) {
+      const { start, end } = term.getSelectionPosition();
+      const at = inPane ? clampTo(inPane, cellAt(e.clientX, e.clientY)) : cellAt(e.clientX, e.clientY);
+      const s = start.y * term.cols + start.x, en = end.y * term.cols + end.x;
+      if (at < (s + en) / 2) selectCells(at, en);
+      else selectCells(s, at + 1);
+      copySelection();
+    }
+    const mousePoint = (e) => ({ target: e.target, detail: e.detail, x: e.clientX, y: e.clientY, sx: e.screenX, sy: e.screenY,
+      altKey: e.altKey, shiftKey: e.shiftKey, metaKey: e.metaKey, ctrlKey: e.ctrlKey });
+    function deferredMove(e) {
+      if (!deferred || e.buttons !== 1) return;
+      deferred.move = mousePoint(e);
+      e.stopImmediatePropagation();
+      e.preventDefault();
+    }
+    function reportMouse(p, action) {
+      const r = term.element.querySelector('.xterm-screen').getBoundingClientRect();
+      const col = Math.min(term.cols, Math.max(1, Math.floor(((p.x - r.left) * term.cols) / r.width) + 1));
+      const row = Math.min(term.rows, Math.max(1, Math.floor(((p.y - r.top) * term.rows) / r.height) + 1));
+      term._core.coreMouseService.triggerMouseEvent({ col, row, x: Math.round(p.x - r.left) + 1, y: Math.round(p.y - r.top) + 1,
+        button: 0, action, ctrl: p.ctrlKey, alt: p.altKey, shift: p.shiftKey });
+    }
+    function selectDeferred(held, pane, moved) {
+      const list = paneList(), at = cellAt(held.down.x, held.down.y), end = cellAt(held.up.x, held.up.y);
+      inPane = list.length > 1 ? pane : null;
+      if (held.down.shiftKey && term.hasSelection()) {
+        extendTo(held.up);
+        return;
+      }
+      if (moved) selectCells(Math.min(at, inPane ? clampTo(inPane, end) : end), Math.max(at, inPane ? clampTo(inPane, end) : end) + 1);
+      else if (held.down.detail >= 3) {
+        const left = inPane ? inPane.left : 0, right = inPane ? inPane.left + inPane.width : term.cols;
+        const y = Math.floor(at / term.cols);
+        selectCells(y * term.cols + left, y * term.cols + right);
+      } else if (held.down.detail === 2) {
+        const y = Math.floor(at / term.cols), x = at % term.cols, line = term.buffer.active.getLine(y);
+        const text = line ? line.translateToString(false) : '', separators = term.options.wordSeparator;
+        let from = x, to = x + 1;
+        while (from > 0 && !separators.includes(text[from - 1] || ' ')) from -= 1;
+        while (to < term.cols && !separators.includes(text[to] || ' ')) to += 1;
+        selectCells(y * term.cols + from, y * term.cols + to);
+      } else {
+        reportMouse(held.down, 1);
+        reportMouse(held.up, 0);
+        return;
+      }
+      clip();
+      copySelection();
+    }
+    function finishDeferred(held) {
+      if (deferred !== held || !held.ready || !held.up || !term || state !== 'open') return;
+      deferred = null;
+      const at = cellAt(held.down.x, held.down.y), pane = paneAt(at);
+      const moved = Math.hypot(held.up.x - held.down.x, held.up.y - held.down.y) > 2;
+      const owns = programOwnsMouse(pane) && !(held.down.altKey || held.down.shiftKey);
+      if (pane === undefined || owns) {
+        reportMouse(held.down, 1);
+        if (held.move || moved) reportMouse(held.move || held.up, 32);
+        reportMouse(held.up, 0);
+      } else selectDeferred(held, pane, moved);
+    }
+    function deferPress(e) {
+      const held = deferred = { down: mousePoint(e), move: null, up: null, ready: false };
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      Promise.resolve(askSplit(true)).then(() => { held.ready = true; finishDeferred(held); });
+    }
+    function edgePress(e) {
+      if (!term || e.button !== 0 || term.element.contains(e.target) || !(e.target === el || box.contains(e.target))) return;
+      const screen = term.element.querySelector('.xterm-screen'), r = screen.getBoundingClientRect();
+      const p = { detail: e.detail, x: Math.max(r.left + 1, Math.min(r.right - 1, e.clientX)),
+        y: Math.max(r.top + 1, Math.min(r.bottom - 1, e.clientY)), sx: e.screenX, sy: e.screenY };
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      screen.dispatchEvent(mouseEv('mousedown', p, { buttons: 1, altKey: e.altKey, shiftKey: e.shiftKey,
+        metaKey: e.metaKey, ctrlKey: e.ctrlKey }));
+    }
+    function press(e) {
+      if (e.button === 2 && term && !ours.has(e) && term.hasSelection() && term.element.contains(e.target) && window.flow.menu && window.flow.menu.popup) {
+        e.stopImmediatePropagation();
+        return;
+      }
+      if (ours.has(e) || !term || e.button !== 0 || !term.element.contains(e.target)) return;
+      if (!paneTimer && o.panesFrom !== 'app' && (!split.length || splitAsk)) {
+        deferPress(e);
+        return;
+      }
+      presses += 1;
+      clearTimeout(linkWait);
+      downAt = { x: e.clientX, y: e.clientY, plain: !(e.altKey || e.shiftKey || e.metaKey || e.ctrlKey) };
+      if (e.metaKey || e.ctrlKey) return;
+      askSplit(false);
+      const at = cellAt(e.clientX, e.clientY), pane = paneAt(at), list = paneList();
+      if (pane === undefined) {
+        term.clearSelection();
+        return;
+      }
+      const ownsMouse = programOwnsMouse(pane) || (!list.length && o.cmd === 'claude' && term.modes.mouseTrackingMode !== 'none');
+      if (!e.altKey && !e.shiftKey && ownsMouse) {
+        pressed = null;
+        return;
+      }
+      const clippedPane = list.length > 1 ? pane : null;
+      const samePane = (!clippedPane && !inPane) || ((clippedPane && clippedPane.paneId) === (inPane && inPane.paneId));
+      if (e.shiftKey && term.hasSelection() && samePane) {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        term.focus();
+        extendTo(e);
+        return;
+      }
+      inPane = clippedPane;
+      pressed = { target: e.target, x: e.clientX, y: e.clientY, sx: e.screenX, sy: e.screenY, detail: e.detail, at,
+        forced: term.modes.mouseTrackingMode !== 'none' };
+      clip();
+      if (!pressed.forced) return;
+      const key = forceKey();
+      if (!key) { pressed = null; return; }
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      const f = mouseEv('mousedown', pressed, { buttons: 1, altKey: false, shiftKey: false, [key]: true });
+      ours.add(f);
+      e.target.dispatchEvent(f);
+      clip();
+    }
+    function release(e) {
+      if (deferred && e.button === 0) {
+        deferred.up = mousePoint(e);
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        finishDeferred(deferred);
+        return;
+      }
+      if (!pressed || ours.has(e) || e.button !== 0) return;
+      const p = pressed, moved = Math.hypot(e.clientX - p.x, e.clientY - p.y) > 2, ask = splitAsk, n = presses;
+      pressed = null;
+      setTimeout(() => {
+        if (!term) return;
+        if (term.hasSelection() && (moved || p.detail > 1)) {
+          Promise.resolve(ask).then(() => {
+            if (!term || n !== presses || !term.hasSelection()) return;
+            const pane = paneAt(p.at), list = paneList();
+            if (pane === undefined) {
+              term.clearSelection();
+              return;
+            }
+            inPane = list.length > 1 ? pane : null;
+            if (moved && p.detail === 1) {
+              const b = inPane ? clampTo(inPane, cellAt(e.clientX, e.clientY)) : cellAt(e.clientX, e.clientY);
+              selectCells(Math.min(p.at, b), Math.max(p.at, b) + 1);
+            }
+            clip();
+            copySelection();
+          });
+          return;
+        }
+        if (moved || p.detail > 1 || !p.forced) return;
+        const screen = term.element.querySelector('.xterm-screen');
+        const down = mouseEv('mousedown', p, { buttons: 1 });
+        ours.add(down);
+        screen.dispatchEvent(down);
+        const up = mouseEv('mouseup', p, { buttons: 0 });
+        ours.add(up);
+        document.dispatchEvent(up);
+      }, 0);
+    }
+
+    /* addon-fit divides by xterm's css cell width, which xterm derives as round(cols * charWidth) / cols, so its answer
+       depends on the current column count and can land one column short until a second fit. The device cell size
+       does not depend on cols. */
+    function propose() {
+      const cell = term._core._renderService.dimensions.device.cell;
+      const dpr = window.devicePixelRatio;
+      if (!(cell.width > 0) || !(cell.height > 0)) return null;
+      const cs = getComputedStyle(box);
+      return {
+        cols: Math.max(2, Math.floor((parseFloat(cs.width) * dpr) / cell.width)),
+        rows: Math.max(1, Math.floor((parseFloat(cs.height) * dpr) / cell.height)),
+      };
+    }
+
+    function fitNow() {
+      if (!term || !sized()) return;
+      let d;
+      if (attachAlone) {
+        if (term.options.fontSize !== FONT_SIZE) { setFont(FONT_SIZE); fitted = ''; }
+        d = propose();
+        if (!d) return;
+        const floor = { cols: Math.max(ATTACH_MIN_COLS, d.cols), rows: Math.max(ATTACH_MIN_ROWS + statusRows, d.rows) };
+        if (floor.cols !== d.cols || floor.rows !== d.rows) {
+          d = fitFont(floor);
+          // the smaller font fits more of the other side: the VM window takes all of it
+          const more = propose();
+          natural = more ? { cols: Math.max(floor.cols, more.cols), rows: Math.max(floor.rows, more.rows) } : floor;
+          if (natural.cols !== floor.cols || natural.rows !== floor.rows) {
+            const cs = getComputedStyle(box);
+            fitted = `${natural.cols}x${natural.rows} in ${parseFloat(cs.width)}x${parseFloat(cs.height)}`;
+            d = natural;
+          }
+        } else {
+          natural = null;
+          fitted = '';
+        }
+      } else {
+        if (!natural && term.options.fontSize !== fontSize()) { setFont(fontSize()); fitted = ''; }
+        d = natural ? fitFont(natural) : propose();
+      }
+      if (!d) return;
+      if (d.cols !== term.cols || d.rows !== term.rows) {
+        term.resize(d.cols, d.rows);
+        mendRows();
+        if (state === 'asleep' || state === 'waking') napped(napNote);
+      }
+      pushSize();
+      layoutMates();
+    }
+
+    /* xterm with no scrollback can leave a screen it resized scrolled past its own last line (ybase above 0 with no
+       lines behind it); each new line then went to a slot another row already used, so rows became one row and one line
+       showed dozens of times (owner's team window, Nov 25 23:1x: 41 rows, 40 of them one row). After every resize each
+       screen is put back on its lines, every row its own; the program's next redraw (tmux redraws on a resize) fills
+       them. */
+    function mendRows() {
+      const bs = term._core._bufferService.buffers;
+      for (const b of [bs.normal, bs.alt]) {
+        const over = b.ybase + term.rows - b.lines.length;
+        if (over > 0) {
+          b.ybase = Math.max(0, b.ybase - over);
+          b.ydisp = Math.min(b.ydisp, b.ybase);
+        }
+        const seen = new Set();
+        for (let i = 0; i < b.lines.length; i++) {
+          const line = b.lines.get(i);
+          if (seen.has(line)) b.lines.set(i, line.clone());
+          else seen.add(line);
+        }
+      }
+    }
+
+    /* A shared VM window is shown at that window's own size. When Flow is its only client, it uses the box at 11.4px,
+       except that the VM window stays at least 80x24 cells and the font shrinks to fit a smaller box. */
+    function fitFont(n) {
+      const cs = getComputedStyle(box);
+      const w = parseFloat(cs.width), h = parseFloat(cs.height);
+      const key = `${n.cols}x${n.rows} in ${w}x${h}`;
+      if (key === fitted) return n;
+      const dpr = window.devicePixelRatio;
+      const need = () => {
+        const cell = term._core._renderService.dimensions.device.cell;
+        return Math.max((n.cols * cell.width) / dpr / w, (n.rows * cell.height) / dpr / h);
+      };
+      setFont(FONT_SIZE);
+      let size = FONT_SIZE;
+      const over = need();
+      if (over > 1) {
+        size = Math.max(MIN_FONT_SIZE, Math.floor((FONT_SIZE / over) * 10) / 10);
+        setFont(size);
+        while (need() > 1 && size > MIN_FONT_SIZE) {
+          size = Math.round((size - 0.1) * 10) / 10;
+          setFont(size);
+        }
+      }
+      fitted = key;
+      return n;
+    }
+
+    function setFont(size) {
+      if (term.options.fontSize === size) return;
+      term.options.fontSize = size;
+      term.options.lineHeight = lineHeight(size);
+    }
+
+    /* nav.js hands a pinch over this window to what is under the fingers as 'flow-pinch' { factor, x, y, t }. The font
+       follows the fingers; once they rest, cols and rows follow the new font with one resize, as at the end of a window
+       drag, since every resize redraws the program. VM attach windows keep their session's normal font or fitted font. */
+    let pinch = null;
+    el.addEventListener('flow-pinch', (e) => {
+      e.stopPropagation();
+      const d = e.detail || {}, f = +d.factor;
+      if (!term || o.attach || natural || !(f > 0) || !Number.isFinite(f)) return;
+      const t = Number.isFinite(+d.t) ? +d.t : Date.now();
+      if (!pinch || t - pinch.last > PINCH_GAP_MS) pinch = { last: t, hold: null, timer: 0 };
+      pinch.last = Math.max(pinch.last, t);
+      const was = Math.log(zoom), step = Math.log(f);
+      let lz = was + step;
+      if (pinch.hold !== null) pinch.hold += step;
+      else if (was !== 0 && Math.sign(lz) !== Math.sign(was)) pinch.hold = 0;   // the step that crosses 100% stops there
+      if (pinch.hold !== null) {
+        lz = Math.abs(pinch.hold) < ZOOM_HOLD ? 0 : pinch.hold - Math.sign(pinch.hold) * ZOOM_HOLD;
+        if (lz !== 0) pinch.hold = null;
+      }
+      zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.exp(lz)));
+      setFont(fontSize());
+      const p = pinch;
+      clearTimeout(p.timer);
+      p.timer = setTimeout(() => {
+        if (pinch === p) pinch = null;
+        if (state === 'disposed') return;
+        if (held) heldFits.add(fitNow);
+        else fitNow();
+      }, PINCH_GAP_MS);
+    });
+
+    function pushSize() {
+      if (state !== 'open' || (sent.cols === term.cols && sent.rows === term.rows)) return;
+      sent = { cols: term.cols, rows: term.rows };
+      window.flow.term.resize(id, term.cols, term.rows);
+    }
+
+    function scheduleFit() {
+      if (state === 'disposed') return;
+      if (!term) { activate(); return; }
+      clearTimeout(fitTimer);
+      if (held) heldFits.add(fitNow);
+      else fitTimer = setTimeout(fitNow, FIT_DELAY_MS);
+    }
+
+    function watchDpr() {
+      const mq = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      const changed = () => {
+        unwatchDpr();
+        if (!term) return;
+        term.options.lineHeight = lineHeight(term.options.fontSize);
+        fitted = '';
+        scheduleFit();
+        watchDpr();
+      };
+      mq.addEventListener('change', changed);
+      unwatchDpr = () => mq.removeEventListener('change', changed);
+    }
+
+    /* ---------- team: a grab handle on each pane's title row ---------- */
+    /* With panesFrom: 'app' the app's single poller (teams.js, only what is on screen) hands the list to setPanes. */
+    function startPanes() {
+      if (!(o.team || o.attach || natural) || o.panesFrom === 'app' || paneTimer || !visible || state !== 'open') return;
+      pollPanes();
+      paneTimer = setInterval(pollPanes, PANE_POLL_MS);
+    }
+
+    function stopPanes() {
+      clearInterval(paneTimer);
+      paneTimer = 0;
+    }
+
+    function pollPanes() {
+      if (paneBusy) return;
+      paneBusy = true;
+      window.flow.term.panes(id, o.host ? { host: o.host, attach: o.attach } : undefined).then((list) => {
+        paneBusy = false;
+        paneErr = '';
+        if (state === 'open') takePanes(list);
+      }, (err) => {
+        paneBusy = false;
+        const msg = String((err && err.message) || err);
