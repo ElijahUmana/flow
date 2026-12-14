@@ -1524,4 +1524,3 @@
 
   window.FlowTerm = { mount, hold, nameFrom };
 })();
-
