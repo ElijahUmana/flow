@@ -1016,3 +1016,512 @@
       }, (err) => {
         paneBusy = false;
         const msg = String((err && err.message) || err);
+        if (msg !== paneErr) console.error(`FlowTerm: flow.term.panes failed for ${id}`, err);
+        paneErr = msg;
+      });
+    }
+
+    function takePanes(list) {
+      panes = Array.isArray(list) ? list : [];
+      /* a selection in a pane that moved, changed size or went no longer covers what it did */
+      if (inPane) {
+        const now = panes.find((p) => p.paneId === inPane.paneId);
+        if (!now || ['left', 'top', 'width', 'height'].some((k) => now[k] !== inPane[k])) {
+          inPane = null;
+          if (term) {
+            term.clearSelection();
+            clip();
+          }
+        }
+      }
+      if (o.attach && panes.length) {
+        const first = panes[0];
+        const oldStatusRows = statusRows;
+        if (Number.isFinite(first.statusRows)) statusRows = first.statusRows;
+        const cols = first.windowWidth;
+        const rows = first.windowHeight + statusRows;
+        const alone = first.sessionAttached === 1;
+        if (alone) {
+          const changed = attachAlone !== true || statusRows !== oldStatusRows || cols !== term.cols || rows !== term.rows;
+          attachAlone = true;
+          natural = null;
+          if (changed) {
+            if (cols !== term.cols || rows !== term.rows) sent = { cols: 0, rows: 0 };
+            fitted = '';
+            fitNow();
+            return;
+          }
+        } else {
+          const changed = attachAlone !== false || !natural || cols !== natural.cols || rows !== natural.rows;
+          attachAlone = false;
+          if (changed) {
+            natural = { cols, rows };
+            fitted = '';
+            fitNow();
+            return;
+          }
+        }
+      }
+      layoutMates();
+    }
+
+    function mateEl(entry) {
+      const m = document.createElement('div');
+      m.className = 'fterm-mate';
+      m.title = 'drag this teammate out to make it its own window';
+      m.innerHTML = '<i></i>';
+      m.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        if (o.onMateDragStart) o.onMateDragStart(entry.pane, e);
+      });
+      return m;
+    }
+
+    function layoutMates() {
+      if (!o.team) return;
+      const keep = new Set();
+      if (term && state === 'open' && panes.length > 1) {
+        /* the same cell size addon-fit reads */
+        const cell = term._core._renderService.dimensions.css.cell;
+        const x0 = box.offsetLeft, y0 = box.offsetTop;
+        for (const p of panes) {
+          keep.add(p.paneId);
+          let entry = mates.get(p.paneId);
+          if (!entry) {
+            entry = { pane: p, el: null };
+            entry.el = mateEl(entry);
+            mates.set(p.paneId, entry);
+            layer.appendChild(entry.el);
+          }
+          entry.pane = p;
+          /* pane-border-status top draws the pane title on the row just above the pane */
+          const titled = p.top > 0;
+          const cols = titled ? Math.max(2, Math.min(p.width, String(p.title || '').length + 5)) : 2;
+          const left = titled ? p.left : p.left + Math.max(0, p.width - 2);
+          const s = entry.el.style;
+          s.left = `${x0 + left * cell.width}px`;
+          s.top = `${y0 + (titled ? p.top - 1 : p.top) * cell.height}px`;
+          s.width = `${cols * cell.width}px`;
+          s.height = `${cell.height}px`;
+          s.setProperty('--cw', `${cell.width}px`);
+          entry.el.classList.toggle('active', !!p.active);
+        }
+      }
+      for (const [paneId, entry] of mates) {
+        if (keep.has(paneId)) continue;
+        entry.el.remove();
+        mates.delete(paneId);
+      }
+    }
+
+    /* ---------- find bar ---------- */
+    /* ⌘F finds in the whole history, which tmux keeps (scrollback 0 here): flow.term.find runs tmux's copy mode on the
+       active pane, which shows each match where it is. Typing finds the nearest match up from where the view was, ↩ the
+       next one up, ⇧↩ the next one down. Closing the bar keeps the view there; a key, or scrolling down to the end, goes
+       back to the end, as after the wheel. tmux has no count, so the bar says only "no matches". Finds run one at a
+       time, in order, and a newer text replaces one not sent yet. An attach window, whose tmux is not Flow's, finds on
+       its screen with xterm's search. */
+    let finds = [], finding = false, foundInTmux = false;
+    const viaTmux = () => !o.attach && state === 'open' && !!window.flow.term.find;
+
+    function openFind() {
+      if (!term) return;
+      findBar.hidden = false;
+      findInput.focus();
+      findInput.select();
+    }
+
+    function closeFind() {
+      findBar.hidden = true;
+      findCount.textContent = '';
+      if (!term) return;
+      if (foundInTmux) tmuxFind({ done: true });
+      foundInTmux = false;
+      finder.clearDecorations();
+      term.focus();
+    }
+
+    /* dir: FIND_UP or FIND_DOWN; incremental: the text changed, so the nearest match up from where this find started */
+    function search(dir, incremental) {
+      if (!term) return;
+      /* find selects or shows its match wherever it is, so a pane's clip from an earlier drag must not hide or cut it */
+      inPane = null;
+      clip();
+      const text = findInput.value;
+      if (viaTmux()) {
+        /* the rows under an xterm selection are about to show other lines */
+        term.clearSelection();
+        foundInTmux = true;
+        /* tmux matches any case for lowercase text, as this bar always has */
+        tmuxFind({ text: text.toLowerCase(), step: incremental ? 0 : dir === FIND_UP ? 1 : -1 });
+        return;
+      }
+      if (!text) {
+        finder.clearDecorations();
+        term.clearSelection();
+        findCount.textContent = '';
+        findCount.classList.remove('none');
+        return;
+      }
+      const options = { caseSensitive: false, incremental, decorations: FIND_DECORATIONS };
+      if (dir === FIND_UP) finder.findPrevious(text, options);
+      else finder.findNext(text, options);
+    }
+
+    function tmuxFind(op) {
+      const last = finds[finds.length - 1];
+      if (op.step === 0 && last && last.step === 0) finds[finds.length - 1] = op;
+      else finds.push(op);
+      if (!finding) nextFind();
+    }
+
+    function nextFind() {
+      const op = finds.shift();
+      finding = !!op;
+      if (!op) return;
+      window.flow.term.find(id, op, o.host ? { host: o.host } : undefined).then((r) => r, (err) => ({ ok: false, error: String((err && err.message) || err) })).then((r) => {
+        if (!r.ok) console.error(`FlowTerm: find in ${id} failed: ${r.error}`);
+        if (state !== 'disposed' && !op.done && !findBar.hidden) {
+          const none = r.ok && !!op.text && !r.found;
+          findCount.textContent = !r.ok ? 'could not search' : none ? 'no matches' : '';
+          findCount.classList.toggle('none', !r.ok || none);
+        }
+        nextFind();
+      });
+    }
+
+    findInput.addEventListener('input', () => search(FIND_UP, true));
+    findInput.addEventListener('focus', focused);
+    findInput.addEventListener('keydown', (e) => {
+      const k = e.key.toLowerCase();
+      if (e.key === 'Enter') { e.preventDefault(); search(e.shiftKey ? FIND_DOWN : FIND_UP, false); }
+      else if (e.key === 'Escape') { e.preventDefault(); closeFind(); }
+      else if (e.metaKey && k === 'f') { e.preventDefault(); findInput.select(); }
+      else if (e.metaKey && k === 'g') { e.preventDefault(); search(e.shiftKey ? FIND_DOWN : FIND_UP, false); }
+    });
+    findBar.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-find]');
+      if (!b) return;
+      if (b.dataset.find === 'close') { closeFind(); return; }
+      search(b.dataset.find === 'up' ? FIND_UP : FIND_DOWN, false);
+      findInput.focus();
+    });
+
+    /* ---------- events on the whole view ---------- */
+    /* Typing in a terminal never triggers the app's single-key shortcuts; ⌘ combos still reach the app and menu. */
+    el.addEventListener('keydown', (e) => { if (!e.metaKey) e.stopPropagation(); });
+
+    /* In tmux mouse mode xterm cancels every wheel event, so sideways swipes are handed to the app from above. */
+    el.addEventListener('wheel', (e) => {
+      if (Math.abs(e.deltaX) <= Math.abs(e.deltaY) || !el.parentElement) return;
+      e.stopPropagation();
+      if (!el.parentElement.dispatchEvent(new WheelEvent('wheel', e))) e.preventDefault();
+    }, { capture: true, passive: false });
+
+    /* ⌘V of files copied in Finder (the paste carries them as Files) types their paths the way a drop does. ⌘V with no
+       text on the clipboard: main saves a clipboard image as a PNG and its path is pasted the same way as a dropped
+       file, so Claude Code attaches it as [Image #N]; on a VM terminal it is put there first. Text pastes stay with
+       xterm. Capture on the root runs before xterm's own paste handler. */
+    /* The Edit menu's Copy and execCommand('copy') use the same clean text. */
+    el.addEventListener('copy', (e) => {
+      if (!term || !term.hasSelection()) return;
+      const text = selected();
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      e.clipboardData.setData('text/plain', text);
+    }, true);
+    /* A right-click on the terminal's screen is the terminal's own menu, as in Terminal.app: Copy, Paste, Select All, the
+       same as ⌘C, ⌘V and ⌘A, and no Cut (owner's right-click Cut/Copy/Paste, batch 10). The window's menu (fork, move)
+       is on its title bar. A program that takes the mouse still gets the right-click itself. */
+    el.addEventListener('contextmenu', (e) => {
+      /* hibernated, the right-click is the window's menu (wake, keep awake): there is nothing to copy or paste into */
+      if (state === 'asleep' || state === 'waking') return;
+      if (!term || !term.element.contains(e.target) || !(window.flow.menu && window.flow.menu.popup)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const items = [
+        { id: 'copy', label: 'Copy', enabled: term.hasSelection() },
+        { id: 'paste', label: 'Paste', enabled: true },
+        { type: 'separator' },
+        { id: 'all', label: 'Select All', enabled: true },
+      ];
+      window.flow.menu.popup(items, { x: e.clientX, y: e.clientY }).then((chosen) => {
+        if (!term) return;
+        if (chosen === 'copy') copy();
+        else if (chosen === 'all') selectShown();
+        else if (chosen === 'paste') {
+          /* main pastes into xterm's input as the Edit menu's Paste does, so it is the page's own paste, as ⌘V: files and
+             images as well as text, and out of the scrollback first */
+          term.focus();
+          window.flow.nativeEdit('paste');
+        }
+      }, (err) => console.error(`FlowTerm: the terminal menu of ${id} could not open`, err));
+    });
+    el.addEventListener('paste', (e) => {
+      if (!term || e.target !== term.textarea) return;
+      const viaCtrlV = !!ctrlV;
+      clearTimeout(ctrlV);
+      ctrlV = 0;
+      const dt = e.clipboardData;
+      if (!dt) { if (viaCtrlV) send('\x16'); return; }
+      const rows = Array.from(dt.files, (f) => ({ host: null, path: window.flow.pathForFile(f) })).filter((r) => r.path);
+      if (rows.length) {
+        e.preventDefault();
+        e.stopPropagation();
+        bring(rows).then((paths) => { if (paths) typePaths(paths); });
+        return;
+      }
+      if (viaCtrlV) {
+        e.preventDefault();
+        e.stopPropagation();
+        pasteImage().then((done) => { if (!done) send('\x16'); });
+        return;
+      }
+      /* xterm takes the text but lets Chromium put it in its hidden input too, where Select All would find it */
+      if (dt.getData('text/plain')) {
+        setTimeout(() => { if (term) term.textarea.value = ''; }, 0);
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      pasteImage();
+    }, true);
+    /* A clipboard image: main saves it as a PNG on this Mac, and on a VM terminal it is put into ~/.flow/pasted-images
+       there first; its path is typed as a dropped file's is, so Claude Code attaches it. Resolves false when the
+       clipboard holds no image. */
+    let ctrlV = 0;   // the timer that sends Control-V itself if the paste a VM terminal's Control-V asked for never comes
+    function pasteImage() {
+      return window.flow.saveClipboardImage().then((file) => {
+        if (!file) return false;
+        if (!o.host) { typePaths([file]); return true; }
+        return bring([{ host: null, path: file }], PASTED_ON_VM).then((paths) => { if (paths) typePaths(paths); return true; });
+      }, (err) => {
+        console.error(`FlowTerm: could not save the clipboard image for ${id}`, err);
+        cannot(`the image on the clipboard could not be saved: ${(err && err.message) || err}`);
+        return true;
+      });
+    }
+
+    /* Files come from Finder ('Files') or from Flow's files group: FLOW_FILES is JSON [{ host, path }], host null on
+       this Mac, path absolute on that machine. */
+    const dragTypes = (e) => (e.dataTransfer ? Array.from(e.dataTransfer.types) : []);
+    const hasFiles = (e) => dragTypes(e).some((t) => t === 'Files' || t === FLOW_FILES);
+    function flowRows(raw) {
+      let rows;
+      try {
+        rows = JSON.parse(raw);
+      } catch (err) {
+        console.error(`FlowTerm: ${id} got a ${FLOW_FILES} drop that is not JSON`, err);
+        return [];
+      }
+      return Array.isArray(rows) ? rows.filter((r) => r && typeof r.path === 'string' && r.path) : [];
+    }
+    /* Why a drop typed nothing, for the app to say (the one kind of notice the owner keeps). */
+    function cannot(text) {
+      if (o.onCannot) o.onCannot(text);
+      else console.error(`FlowTerm: ${id}: ${text}`);
+    }
+    function typePaths(paths) {
+      if (term && (state === 'open' || state === 'opening')) term.paste(`${paths.map(shellQuote).join(' ')} `);
+    }
+    /* Files on the other machine are carried first (vmfiles through flow.files): a Mac file to a VM terminal is put
+       into the workspace's VM folder (vmFolder, or dir), a VM file to a Mac terminal is copied into the Mac's downloads
+       and the app hears of it (onDownload). Resolves the paths to type in order, or null after saying why. */
+    function bring(rows, dir) {
+      const here = o.host || null;
+      return Promise.all(rows.map(async (r) => {
+        const from = r.host || null;
+        const name = r.path.split('/').pop();
+        if (from === here) return { path: r.path };
+        if (from && here) return { error: `${name} is on ${from}, and this terminal runs on ${here}` };
+        try {
+          const res = here
+            ? await window.flow.files.put(r.path, here, dir || o.vmFolder || '~', { make: !!dir })
+            : await window.flow.files.copy(from, r.path);
+          if (!res || !res.ok) return { error: `${name}: ${(res && res.error) || 'no answer'}` };
+          if (!here && o.onDownload) o.onDownload(res.file);
+          return { path: here ? res.path : res.file };
+        } catch (err) {
+          console.error(`FlowTerm: could not carry ${r.path} for ${id}`, err);
+          return { error: `${name}: ${(err && err.message) || err}` };
+        }
+      })).then((landed) => {
+        const failed = landed.find((x) => x.error);
+        if (failed) { cannot(failed.error); return null; }
+        return landed.map((x) => x.path);
+      });
+    }
+    el.addEventListener('dragover', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = 'copy';
+      el.classList.add('fterm-drop');
+    });
+    el.addEventListener('dragleave', (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove('fterm-drop'); });
+    el.addEventListener('drop', (e) => {
+      el.classList.remove('fterm-drop');
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!term) return;
+      const rows = dragTypes(e).includes(FLOW_FILES)
+        ? flowRows(e.dataTransfer.getData(FLOW_FILES))
+        : Array.from(e.dataTransfer.files, (f) => ({ host: null, path: window.flow.pathForFile(f) })).filter((r) => r.path);
+      if (!rows.length) return;
+      term.focus();
+      bring(rows).then((paths) => { if (paths) typePaths(paths); });
+    });
+
+    /* A double-click in a hibernated terminal wakes it, and nothing else does there: one click (to focus it, or by the way)
+       and keys never wake it (owner, Nov 28). The second press is the one macOS counts as a second click (mousedown detail
+       2, at the owner's own double-click speed), and the wake comes at that press's release if the pointer has not moved
+       (a drag selects instead). Its own press and release, not click or dblclick: xterm draws every row again on the frame
+       after a press, and Chromium sends neither when the node pressed on is gone by the release. The word the double-click
+       selected in the saved screen is let go. */
+    box.addEventListener('mousedown', (e) => {
+      if (state !== 'asleep' || e.button !== 0 || e.detail < 2 || !term || !term.element.contains(e.target)) return;
+      const x = e.clientX, y = e.clientY;
+      window.addEventListener('mouseup', (u) => {
+        if (u.button !== 0 || state !== 'asleep' || !term || Math.hypot(u.clientX - x, u.clientY - y) > 4) return;
+        term.clearSelection();
+        wake();
+      }, { capture: true, once: true });
+    });
+
+    const ro = new ResizeObserver(scheduleFit);
+    ro.observe(box);
+
+    const internal = {
+      data(data) {
+        if (!term) return;
+        napUp = false;
+        term.write(data);
+        if (!paneTimer && o.panesFrom !== 'app' && /\x1b\[\?(?:9|100[0-6]|1015|1016)[hl]/.test(data)) askSplit(true);
+        if (drawn || (state !== 'open' && state !== 'opening')) return;
+        drawn = true;
+        early.splice(0).forEach(send);
+      },
+      exit(code) {
+        if (state !== 'open' && state !== 'opening') return;
+        state = 'ended';
+        stopPanes();
+        panes = [];
+        layoutMates();
+        notice(ENDED);
+        if (o.onExit) o.onExit(code);
+      },
+      /* its session ended for a hibernation: main dropped its client without a word and sent the screen it saves */
+      slept(saved) {
+        if (state === 'disposed' || state === 'asleep' || state === 'waking') return;
+        /* an open on its way is answered for a session that is gone */
+        openSeq += 1;
+        clearTimeout(waitTimer);
+        stopPanes();
+        panes = [];
+        layoutMates();
+        drawn = false;
+        early = [];
+        state = 'asleep';
+        napSeq += 1;
+        nap = saved && typeof saved.screen === 'string' ? saved : undefined;
+        napped(SLEEPING);
+      },
+      /* woken from another window, or by the app with no window of its own asking: the window that asked attaches on its
+         own answer */
+      woke() {
+        if (state === 'asleep' && !waking) awaken();
+      },
+    };
+    live.set(id, internal);
+
+    /* returns whether this window still had (or was getting) a tmux client */
+    function teardown() {
+      if (state === 'disposed') return false;
+      const attached = state === 'open' || state === 'opening';
+      state = 'disposed';
+      deferred = null;
+      if (live.get(id) === internal) live.delete(id);
+      clearTimeout(fitTimer);
+      clearTimeout(parkTimer);
+      clearTimeout(waitTimer);
+      clearTimeout(copyTimer);
+      clearTimeout(selectionTimer);
+      heldFits.delete(fitNow);
+      stopPanes();
+      ro.disconnect();
+      if (unwatchDpr) unwatchDpr();
+      document.removeEventListener('mousemove', deferredMove, true);
+      document.removeEventListener('mouseup', release, true);
+      clearTimeout(linkWait);
+      finds = [];
+      if (term) term.dispose();
+      term = null;
+      finder = null;
+      mates.clear();
+      el.remove();
+      return attached;
+    }
+
+    return {
+      el,
+      focus() { if (term) term.focus(); else wantFocus = true; },
+      fit() {
+        if (!term) { activate(); return; }
+        clearTimeout(fitTimer);
+        if (held) heldFits.add(fitNow);
+        else fitNow();
+      },
+      setVisible(v) {
+        if (state === 'disposed') return;
+        visible = !!v;
+        if (!visible) { stopPanes(); schedulePark(); return; }
+        clearTimeout(parkTimer);
+        if (!term) { activate(); return; }
+        if (state === 'parked') { unpark(); return; }
+        scheduleFit();
+        startPanes();
+      },
+      setPanes(list) { if (state === 'open') takePanes(list); },
+      wake() { return wake(); },
+      /* the font's size as a share of the usual (the agent panel's own zoom); cols and rows follow with one fit */
+      setZoom(z) {
+        if (!(z > 0)) return;
+        zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
+        if (term && !o.attach && !natural) scheduleFit();
+      },
+      rest() { park(); },
+      find() { openFind(); },
+      /* text typed elsewhere for this terminal (the left sidebar hands it the first key typed after its row was clicked) */
+      type(text) { send(String(text)); },
+      selectAll() { selectShown(); },
+      detach() { if (teardown()) window.flow.term.detach(id); },
+      kill() {
+        if (teardown()) killed.add(id);
+        return window.flow.term.kill(id, o.host ? { host: o.host, attach: o.attach } : undefined);
+      },
+      dispose() { if (teardown()) window.flow.term.detach(id); },
+      getText(maxLines) {
+        if (!term) return '';
+        const buf = term.buffer.active;
+        const lines = [];
+        for (let y = buf.viewportY; y < buf.viewportY + term.rows; y++) {
+          const line = buf.getLine(y);
+          /* to cols: after the terminal narrows, the alternate buffer (tmux's) keeps the cells past the right edge */
+          lines.push(line ? line.translateToString(true, 0, term.cols) : '');
+        }
+        while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+        const n = maxLines > 0 ? Math.min(maxLines, lines.length) : lines.length;
+        return lines.slice(lines.length - n).join('\n');
+      },
+      get state() { return state; },
+      get cols() { return term ? term.cols : 0; },
+      get rows() { return term ? term.rows : 0; },
+      get fontSize() { return term ? term.options.fontSize : 0; },
+    };
+  }
+
+  window.FlowTerm = { mount, hold, nameFrom };
+})();
+
