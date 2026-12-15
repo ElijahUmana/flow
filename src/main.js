@@ -1732,3 +1732,869 @@ app.on('web-contents-created', (_event, contents) => {
 // ---------- Full Disk Access (macOS) ----------
 
 // Flow's terminals and agents, and touch.js's trackpad settings, reach what macOS keeps behind Full Disk Access, and only
+// the person at the Mac can turn it on. One grant lasts through every build: Flow's code identity is fixed (sign-flow.sh,
+// so.flow.app and one certificate). Opening a file that only Full Disk Access may read tells: EPERM without it.
+// FLOW_FULL_DISK_PROBE (paths, colon-separated) checks other files instead, on any platform.
+const FULL_DISK_FILES = process.env.FLOW_FULL_DISK_PROBE ? process.env.FLOW_FULL_DISK_PROBE.split(':').filter(Boolean)
+  : process.platform === 'darwin' ? [path.join(HOME, 'Library/Application Support/com.apple.TCC/TCC.db'), '/Library/Application Support/com.apple.TCC/TCC.db']
+    : [];
+const FULL_DISK_SETTINGS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles';
+const FULL_DISK_EVERY_MS = 3000;
+const FULL_DISK_SAY = {
+  granted: 'on',
+  needed: 'off',
+  restart: 'on for a new Flow process; this one keeps the old answer until Flow starts again',
+  unknown: `no answer from ${FULL_DISK_FILES.join(', ')}`,
+};
+// state: 'granted', 'needed', 'restart' or 'unknown'. The setup card (app.js) goes to the first main window that asks,
+// at most once a launch; card is that window while the card shows.
+const fullDisk = { state: null, wanting: new Set(), card: null, shown: false, sent: null, timer: null, checking: null };
+
+// { file, reads } for the first file that answers, null when none does
+async function readsProtected() {
+  for (const file of FULL_DISK_FILES) {
+    let fh = null;
+    try {
+      fh = await fs.promises.open(file, 'r');
+      await fh.read(Buffer.alloc(1), 0, 1, 0);
+      return { file, reads: true };
+    } catch (e) {
+      if (e.code === 'EPERM') return { file, reads: false };
+    } finally {
+      if (fh) await fh.close().catch(() => {});
+    }
+  }
+  return null;
+}
+
+// macOS can keep a running process on the answer it had before the grant; a new process of Flow's gets the one it has now
+const newProcessReads = (file) => new Promise((resolve) => {
+  execFile('/usr/bin/head', ['-c', '1', file], { timeout: 5000 }, (err) => resolve(!err));
+});
+
+async function fullDiskNow() {
+  const r = await readsProtected();
+  if (!r) return 'unknown';
+  if (r.reads) return 'granted';
+  return (await newProcessReads(r.file)) ? 'restart' : 'needed';
+}
+
+function checkFullDisk() {
+  if (!fullDisk.checking) {
+    fullDisk.checking = fullDiskNow().then((state) => {
+      if (state !== fullDisk.state) console.log(`[flow] full disk access: ${FULL_DISK_SAY[state]}`);
+      fullDisk.state = state;
+      updateFullDisk();
+    }, (e) => console.error(`[flow] could not check full disk access: ${e.message}`)).finally(() => { fullDisk.checking = null; });
+  }
+  return fullDisk.checking;
+}
+
+// The card window hears each change; the card goes for good once Flow has the access. While it shows, Flow checks again
+// every FULL_DISK_EVERY_MS and whenever a Flow window comes to the front.
+function updateFullDisk() {
+  const lacking = fullDisk.state === 'needed' || fullDisk.state === 'restart';
+  if (lacking && !fullDisk.shown) {
+    const wc = [...fullDisk.wanting].find((w) => !w.isDestroyed() && mainContents.has(w.id));
+    if (wc) {
+      fullDisk.shown = true;
+      fullDisk.card = wc;
+      wc.once('destroyed', () => closeFullDiskCard(wc));
+    }
+  }
+  const say = fullDisk.state === 'granted' ? 'granted' : lacking ? fullDisk.state : null;
+  if (fullDisk.card && say && say !== fullDisk.sent) {
+    fullDisk.sent = say;
+    fullDisk.card.send('access:full-disk', say);
+  }
+  if (say === 'granted') fullDisk.card = null;
+  if (fullDisk.card && !fullDisk.timer) fullDisk.timer = setInterval(checkFullDisk, FULL_DISK_EVERY_MS);
+  if (!fullDisk.card && fullDisk.timer) {
+    clearInterval(fullDisk.timer);
+    fullDisk.timer = null;
+  }
+}
+
+function closeFullDiskCard(wc) {
+  if (fullDisk.card !== wc) return;
+  fullDisk.card = null;
+  updateFullDisk();
+}
+
+// Quits as ⌘Q quits (every window is kept) and starts Flow again once this process has exited. A packaged Flow on macOS
+// starts through LaunchServices, as from the Dock, so it is its own responsible process and macOS reads Flow's own grants
+// for it (MAC_NOTES 82); -n so a test copy never brings up another Flow. Its FLOW_ variables and arguments go with it.
+let restartAfterQuit = false;
+function restartFlow() {
+  restartAfterQuit = true;
+  app.quit();
+}
+function relaunchFlow() {
+  const bundle = path.resolve(process.execPath, '..', '..', '..');
+  if (process.platform !== 'darwin' || !app.isPackaged || path.extname(bundle) !== '.app') {
+    app.relaunch();
+    console.log('[flow] restarting: Flow starts again once it has exited');
+    return;
+  }
+  const env = Object.keys(process.env).filter((k) => k.startsWith('FLOW_')).flatMap((k) => ['--env', `${k}=${process.env[k]}`]);
+  const args = process.argv.slice(1);
+  app.relaunch({ execPath: '/usr/bin/open', args: ['-n', ...(BACKGROUND ? ['-g'] : []), ...env, bundle, ...(args.length ? ['--args', ...args] : [])] });
+  console.log(`[flow] restarting: open -n ${bundle} once Flow has exited`);
+}
+
+// ---------- hibernating (batch 29) ----------
+
+// A workspace's terminals as the state has them: its windows, open or closed, and its agent (src/space/agent.js).
+const stateTerms = (ws) => [...(Array.isArray(ws.windows) ? ws.windows : []), ...(Array.isArray(ws.closed) ? ws.closed : []),
+  ...(ws.agent && typeof ws.agent === 'object' ? [ws.agent] : [])];
+
+// A window as the state has it, open or closed: { ws, w }, or null when the state does not have it (yet).
+// Every workspace the state has: the tree (children all the way down), those in the trash, and one a version 11 close
+// kept for its undo.
+function stateWorkspaces(doc) {
+  const out = [];
+  const walk = (list) => {
+    for (const ws of Array.isArray(list) ? list : []) if (ws && typeof ws === 'object') { out.push(ws); walk(ws.children); }
+  };
+  walk(doc && doc.ws);
+  for (const e of doc && Array.isArray(doc.trash) ? doc.trash : []) walk(e && e.ws ? [e.ws] : []);
+  for (const u of doc && doc.ui && Array.isArray(doc.ui.workspaceUndos) ? doc.ui.workspaceUndos : []) walk(u && u.ws ? [u.ws] : []);
+  return out;
+}
+
+function stateWindow(id) {
+  const doc = store.load();
+  for (const ws of stateWorkspaces(doc)) {
+    const w = stateTerms(ws).find((x) => x && String(x.id) === id);
+    if (w) return { ws, w };
+  }
+  return null;
+}
+
+// The workspace agent's spec when that is what found is, so it hibernates and wakes with its own flags.
+const agentSpace = (found) => (found && found.ws.agent === found.w ? { sessionId: String(found.w.sessionId || ''), ws: String(found.ws.id), name: String(found.ws.name || found.ws.id) } : null);
+
+// Main's own look at whether a window may hibernate (the renderer's view can be old); pty checks its processes.
+function hibernate(id, opts) {
+  const found = stateWindow(id), w = found && found.w;
+  const why = !w ? '' : w.type !== 'term' || w.cmd !== 'claude' ? 'not a claude window'
+    : w.host ? 'runs on another host' : w.attach ? 'attached to a session flow did not start'
+      : w.mate ? 'a teammate' : w.awake === true ? 'kept awake' : '';
+  const space = agentSpace(found);
+  return why ? { ok: false, reason: why } : pty.hibernate(id, { byHand: !!(opts && opts.byHand), ...(space ? { space } : {}) });
+}
+
+// A wake with no record is a plain resume of the window's conversation in its folder, and a fork with no transcript of its
+// own starts as that fork again: as the renderer says, else as the state has them.
+function wakeOpts(id, opts) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const found = stateWindow(id), space = o.space && typeof o.space === 'object' ? o.space : agentSpace(found);
+  const folder = found ? found.w.cwd || found.ws.folder : '';
+  return {
+    ...(space ? { space } : {}),
+    sessionId: o.sessionId ? String(o.sessionId) : found && found.w.sessionId ? String(found.w.sessionId) : '',
+    forkFrom: o.forkFrom ? String(o.forkFrom) : found && found.w.forkFrom ? String(found.w.forkFrom) : '',
+    cwd: o.cwd ? String(o.cwd) : folder ? String(folder) : '',
+    cols: Number(o.cols) || 0,
+    rows: Number(o.rows) || 0,
+  };
+}
+
+// The windows the state has, open or closed, in the tree or the trash: id -> hibernated.
+function knownWindows() {
+  const known = new Map();
+  for (const ws of stateWorkspaces(store.load())) {
+    for (const w of stateTerms(ws)) {
+      if (w && w.id != null) known.set(String(w.id), !!w.hibernated);
+    }
+  }
+  return known;
+}
+
+const HIBERNATE_AFTER = [1, 5, 15, 30, 0];   // minutes; 0 is never
+function hibernateMinutes() {
+  const doc = store.load(), m = doc && doc.ui ? doc.ui.hibernateMin : undefined;
+  return HIBERNATE_AFTER.includes(m) ? m : 5;
+}
+
+// ---------- the workspace agent's MCP server (src/space/mcp.js) ----------
+
+let claudeConfigDir = '';   // the CLAUDE_CONFIG_DIR Flow's terminals run with (pty's login environment), else ~/.claude
+const spaceCalls = new Map();   // call id -> { resolve, reject, timer, wc }
+let spaceCallN = 0;
+/* A call to the main window's flowCtl (src/space/ctl.js): the board's model lives there. */
+function spaceCall(method, args, ms = 120000) {
+  const win = flowWindows().find((w) => mainContents.has(w.webContents.id));
+  if (!win) return Promise.reject(new Error('Flow\'s main window is not open'));
+  const id = ++spaceCallN;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { spaceCalls.delete(id); reject(new Error(`Flow's window did not answer ${method} within ${ms / 1000} s`)); }, ms);
+    spaceCalls.set(id, { resolve, reject, timer, wc: win.webContents.id });
+    win.webContents.send('space:call', id, method, args);
+  });
+}
+/* The text on a page window's shown tab (its live guest at url, else its first), read in a world of its own so the page's
+   scripts cannot see or change the reading. { title, text, cut } or { error }. */
+async function pageText(guestIds, url, chars) {
+  const live = (Array.isArray(guestIds) ? guestIds : []).map((id) => webContents.fromId(Number(id)))
+    .filter((g) => g && !g.isDestroyed() && g.getType() === 'webview' && pages.has(g.id));
+  const guest = live.find((g) => g.getURL() === url) || live[0];
+  if (!guest) return { error: 'the page is not loaded (its window is not on screen or not opened yet)' };
+  const n = Math.max(0, Math.min(40000, Number(chars) || 0));
+  return guest.executeJavaScriptInIsolatedWorld(1717, [{ code: `(() => { const t = document.body ? document.body.innerText : ''; return { title: document.title, url: location.href, text: t.slice(0, ${n}), cut: t.length > ${n} }; })()` }]);
+}
+/* What the open terminals are doing, read off their screens, and since when, from their transcripts:
+   id -> { state: working|waiting|idle|other|not running, since, lastWrite }. */
+async function terminalStates(list) {
+  const out = {};
+  await Promise.all((Array.isArray(list) ? list : []).slice(0, 400).map(async (t) => {
+    const id = String(t && t.id);
+    const r = await pty.screen(id, { host: t && t.host ? String(t.host) : '', attach: t && t.attach ? String(t.attach) : '', lines: 1 })
+      .catch((e) => ({ ok: false, error: e.message }));
+    const state = r.ok ? r.state : 'not running';
+    let since = 0, lastWrite = 0;
+    if (t && t.sessionId) {
+      try {
+        const dir = claudeConfigDir || path.join(HOME, '.claude');
+        lastWrite = spaceTurns.lastWrite(dir, String(t.sessionId));
+        since = state === 'working' ? spaceTurns.recent(dir, String(t.sessionId), 1).lastPromptAt : lastWrite;
+      } catch (e) {
+        console.error(`[flow] could not read ${t.sessionId}'s transcript for its state: ${e.message}`);
+      }
+    }
+    out[id] = { state, since: since || 0, lastWrite: lastWrite || 0 };
+  }));
+  return out;
+}
+/* The workspace agent's conversation for the Workspace Bar (src/space/bar.js): its last turns, each reply as its last
+   text block, read again only when its transcript changed. { turns } or { turns: [], missing: true } before it has one. */
+const THREAD_MAX = 80, THREAD_TEXT = 4000;
+const threads = new Map();   // session id -> { size, mtimeMs, count, value }
+function agentThread(sessionId, count) {
+  const n = Math.max(1, Math.min(THREAD_MAX, Math.floor(count) || 30));
+  const dir = claudeConfigDir || path.join(HOME, '.claude');
+  const file = spaceTurns.find(dir, sessionId);
+  if (!file) return { turns: [], missing: true };
+  let st;
+  try {
+    st = fs.statSync(file);
+  } catch (e) {
+    if (e.code === 'ENOENT') return { turns: [], missing: true };
+    throw e;
+  }
+  const had = threads.get(sessionId);
+  if (had && had.size === st.size && had.mtimeMs === st.mtimeMs && had.count === n) return had.value;
+  const r = spaceTurns.recent(dir, sessionId, n, THREAD_TEXT, true);
+  const value = { turns: r.turns.map((t) => ({ role: t.role, at: t.at, textAt: t.textAt || 0, text: t.text, uuid: t.uuid || null })) };
+  threads.set(sessionId, { size: st.size, mtimeMs: st.mtimeMs, count: n, value });
+  return value;
+}
+
+// ---------- IPC ----------
+
+function trusted(event) {
+  const frame = event.senderFrame;
+  return flowContents.has(event.sender.id) && !!frame && !frame.parent;
+}
+
+function handle(channel, fn) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!trusted(event)) throw new Error(`flow: ${channel} is only available to Flow windows`);
+    return fn(event, ...args);
+  });
+}
+
+function on(channel, fn) {
+  ipcMain.on(channel, (event, ...args) => {
+    if (!trusted(event)) {
+      console.warn(`[flow] ignored ${channel} from an untrusted sender`);
+      return;
+    }
+    fn(event, ...args);
+  });
+}
+
+// ⌘V of an image in a terminal: Claude Code takes an image by its file path. Never written under ~/.claude.
+// Electron 45's clipboard is the promise-based ClipboardItem API (readImage() is gone).
+async function saveClipboardImage() {
+  for (const item of await clipboard.read()) {
+    const type = item.types.includes('image/png') ? 'image/png' : item.types.find((t) => t.startsWith('image/'));
+    if (!type) continue;
+    const data = Buffer.from(await (await item.getType(type)).arrayBuffer());
+    const png = type === 'image/png' ? data : nativeImage.createFromBuffer(data).toPNG();
+    if (!png.length) continue;
+    const dir = path.join(app.getPath('userData'), 'pasted-images');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, `paste-${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}.png`);
+    fs.writeFileSync(file, png, { mode: 0o600, flag: 'wx' });
+    return file;
+  }
+  return null;
+}
+
+function setupIpc() {
+  ipcMain.on('flow:info', (event) => {
+    event.returnValue = trusted(event) ? { version: app.getVersion() } : { version: '' };
+  });
+
+  handle('state:load', (event) => store.load(event.sender.id));
+  on('state:save', (event, obj, pages, base) => store.save(obj, event.sender.id, shownPages(pages), base));
+  on('fingers:wanted', (event) => touch.want(event.sender));
+  on('access:full-disk-wanted', (event) => {
+    const wc = event.sender;
+    if (!mainContents.has(wc.id)) return;
+    // asked again from the card's window: its page was replaced, and the card with it
+    if (fullDisk.card === wc) closeFullDiskCard(wc);
+    if (!fullDisk.wanting.has(wc)) {
+      fullDisk.wanting.add(wc);
+      wc.once('destroyed', () => fullDisk.wanting.delete(wc));
+    }
+    updateFullDisk();
+  });
+  on('access:full-disk-open', () => {
+    shell.openExternal(FULL_DISK_SETTINGS).catch((e) => console.error(`[flow] could not open Full Disk Access in System Settings: ${e.message}`));
+  });
+  on('access:full-disk-closed', (event) => closeFullDiskCard(event.sender));
+  on('app:restart', () => restartFlow());
+  on('win:lights', (event, shown) => {
+    const w = BrowserWindow.fromWebContents(event.sender);
+    if (process.platform !== 'darwin' || !w || w.isDestroyed()) return;
+    lightsShown.set(w, shown === true);
+    w.setWindowButtonVisibility(shown === true);
+  });
+  // a frameless window's own controls (the sidebar's .wctl); its menu button opens the app menu, which has no bar here
+  on('win:control', (event, what, x, y) => {
+    const w = BrowserWindow.fromWebContents(event.sender);
+    if (!w || w.isDestroyed()) return;
+    if (what === 'close') w.close();
+    else if (what === 'minimize') w.minimize();
+    else if (what === 'maximize') { if (w.isMaximized()) w.unmaximize(); else w.maximize(); }
+    else if (what === 'menu') Menu.getApplicationMenu().popup({ window: w, x: Math.round(Number(x) || 0), y: Math.round(Number(y) || 0) });
+  });
+  handle('win:state', (event) => {
+    const w = BrowserWindow.fromWebContents(event.sender);
+    return w ? { maximized: w.isMaximized(), fullScreen: w.isFullScreen() } : null;
+  });
+  handle('state:flush', (event, obj, pages, base) => store.flush(obj, event.sender.id, shownPages(pages), base));
+
+  handle('term:open', (event, opts) => pty.open(event.sender, opts));
+  on('term:write', (event, id, data) => pty.write(event.sender.id, id, data));
+  on('term:resize', (event, id, cols, rows) => pty.resize(event.sender.id, id, cols, rows));
+  on('term:detach', (event, id) => pty.detach(event.sender.id, id));
+  handle('term:kill', (_event, id, opts) => pty.kill(id, opts));
+  handle('term:restoreAttach', (_event, id, opts) => pty.restoreAttach(id, opts));
+  handle('term:exists', (_event, id, opts) => pty.exists(id, opts));
+  handle('term:list', (_event, expected) => pty.list(expected));
+  handle('term:panes', (_event, id, opts) => pty.panes(id, opts));
+  handle('term:liveSessions', (_event, ids) => pty.liveSessions(ids));
+  handle('term:titles', (_event, ids) => pty.titles(ids));
+  handle('term:find', (_event, id, op, opts) => pty.find(id, op, opts));
+  handle('term:breakPane', (_event, id, paneId, newId) => pty.breakPane(id, paneId, newId));
+  handle('term:joinPane', (event, srcId, dstId) => pty.joinPane(event.sender.id, srcId, dstId));
+  handle('term:teammate', (_event, id, paneId, opts) => pty.teammate(id, paneId, opts));
+  handle('term:resumeCommand', (_event, sessionId, opts) => pty.resumeCommand(sessionId, opts));
+  handle('term:holds', (_event, id, sessionId, opts) => pty.holds(id, sessionId, opts));
+  handle('term:hibernate', (_event, id, opts) => hibernate(String(id), opts));
+  handle('term:wake', (_event, id, opts) => pty.wake(String(id), wakeOpts(String(id), opts)));
+  // the workspace agent (src/space/agents.js): its Claude started with no terminal client, the owner's words typed in,
+  // and the titles that say whether it works
+  handle('agent:start', (_event, id, opts) => pty.startAgent(String(id), opts));
+  handle('agent:type', (_event, id, text) => pty.agentType(String(id), String(text)));
+  handle('agent:status', (_event, ids) => pty.agentStatus(Array.isArray(ids) ? ids.map(String) : []));
+  handle('agent:turn', (_event, session, uuid) => pty.agentTurn(String(session), String(uuid || '')));
+  handle('agent:stop', (_event, id) => pty.agentStop(String(id)));
+  handle('agent:thread', (_event, session, count) => agentThread(String(session), Number(count)));
+  handle('term:slept', (_event, id) => pty.slept(String(id)));
+  handle('term:forget', (_event, id) => pty.forget(String(id)));
+  handle('term:held', () => pty.held());
+  handle('term:branch', (_event, id) => pty.branch(String(id)));
+  handle('term:front', (_event, id) => pty.front(String(id)));
+
+  on('space:reply', (event, id, r) => {
+    const c = spaceCalls.get(id);
+    if (!c || c.wc !== event.sender.id) return;
+    spaceCalls.delete(id);
+    clearTimeout(c.timer);
+    if (r && r.ok) c.resolve(r.value);
+    else c.reject(new Error((r && r.error) || 'no answer'));
+  });
+  handle('space:config', (_event, scope) => space.configFor(scope));
+  on('space:said', (_event, scope, text) => space.noteSaid(scope, text));
+  handle('space:type', (_event, id, text, enter, opts) => pty.typeInto(String(id), String(text), !!enter, opts));
+  handle('space:states', (_event, list) => terminalStates(list));
+
+  handle('sessions:list', () => sessions.list());
+  handle('sessions:search', (_event, query, opts) => sessions.search(query, opts));
+  // Only the two guards that reopen a conversation ask this. A claude Flow has just ended (still exiting) is left out:
+  // the window opens at once, and pty's open starts its terminal's claude once that one has exited.
+  handle('sessions:running', async () => (await sessions.running()).filter((r) => !pty.isEnding(r.pid)));
+  handle('sessions:has', (_event, id) => sessions.has(id));
+  // Ask's index (sessions.js query, sessions-index.js): units of everything Flow can take the owner to, by words and
+  // vectors, and the text of the ones the panel cites
+  handle('search:query', (_event, opts) => sessions.query(opts));
+  handle('search:passages', (_event, ids) => sessions.passages(ids));
+  handle('search:embed', (_event, texts) => sessions.embed(texts));
+  handle('search:info', () => sessions.info());
+  handle('search:conversations', (_event, opts) => sessions.conversations(opts));
+  handle('search:segments', (_event, id) => sessions.segments(id));
+  handle('search:df', (_event, words) => sessions.df(words));
+  handle('search:suggest', (_event, words) => sessions.suggest(words));
+  // Ask's sources from a pop-out (goto.js): the main window goes there and comes forward
+  handle('goto:go', (_event, where, x) => {
+    const win = flowWindows().find((w) => mainContents.has(w.webContents.id));
+    if (!win) return { ok: false, error: 'the main window is not open' };
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    win.webContents.send('goto', where, x);
+    return { ok: true };
+  });
+  // the Ports view (ports-view.js): the port manager's list, or why there is none. A manager that took the connection
+  // but does not answer (stopped, hung) says so after 8 s instead of holding the view.
+  handle('ports:list', async () => {
+    try {
+      return { ok: true, ...(await portsClient.list({ timeout: 8000 })) };
+    } catch (e) {
+      if (!(e instanceof portsClient.PortsError)) throw e;
+      return { ok: false, missing: e.code === 'no-manager', error: e.message };
+    }
+  });
+
+  // Ask's ordered list (src/rank): updates follow on rank:update to the window that asked, the last one final.
+  handle('rank:run', (event, input) => askRank.run(event.sender, input));
+  handle('rank:stop', (_event, id) => askRank.stop(id));
+  handle('rank:warm', () => askRank.warm());
+
+  handle('files:list', (_event, host, dir) => files.list(host, dir));
+  handle('files:exist', (_event, paths) => files.exist(paths));
+  handle('files:open', async (_event, host, file, how) => {
+    const r = await files.open(host, file, how === 'dropped' ? 'dropped' : undefined);
+    // a file opened in its own app is one Flow opened: Ask finds it by its lines
+    if (r && r.app && !host) sessions.fileOpened(file).catch((e) => console.error(`[flow] search index: ${e.message}`));
+    return r;
+  });
+  on('files:watch', (event, dirs) => files.watch(event.sender, dirs));
+  on('files:reveal', (_event, file) => files.reveal(file));
+  handle('files:copy', (_event, host, p, macDir) => vmfiles.copy(host, p, macDir == null ? undefined : macDir));
+  handle('files:put', (_event, macFile, host, dir, opts) => vmfiles.put(macFile, host, dir, opts));
+  handle('files:retry', () => vmfiles.retryNow());
+
+  // A space already in a pop-out comes forward instead of opening twice. A pop-out on its way out never comes back:
+  // its space opens again once it has saved and closed. frame: where a new pop-out opens (one closePopout gave).
+  const openWindow = (h, frame) => {
+    const space = spaceOf(h);
+    const open = space && popoutOf(space);
+    if (open && leaving.has(open)) open.once('closed', () => { if (!quitting) openWindow(h, frame); });
+    else if (open) bringForward(open);
+    else createWindow(h, false, frame);
+  };
+  const frameOf = (f) => (f && typeof f === 'object' && ['x', 'y', 'width', 'height'].every((k) => Number.isFinite(f[k]))
+    ? { x: f.x, y: f.y, width: f.width, height: f.height, maximized: !!f.maximized, fullScreen: !!f.fullScreen } : undefined);
+  // Flow Ask's answer box (answer.js): the places of a ranked list with their quoted lines and the answer as prose,
+  // read from the index; a conversation's window and workspace come from Flow's own state
+  const windowOf = (sessionId) => {
+    const doc = store.load();
+    for (const ws of doc && Array.isArray(doc.ws) ? doc.ws : []) {
+      for (const w of [...(ws.windows || []), ...(ws.closed || [])]) {
+        if (w && w.sessionId === sessionId) return { title: w.title || w.label || '', ws: ws.name || '' };
+      }
+    }
+    return null;
+  };
+  // s-tree's conversation families (src/forktree.js) give the prose its "a branch of ..." lines; a build without them says
+  // no relation
+  let tree = null;
+  try {
+    tree = require('./forktree');
+  } catch (e) {
+    if (e.code !== 'MODULE_NOT_FOUND' || !String(e.message).includes("'./forktree'")) throw e;
+  }
+  handle('answer:places', (_event, req) => answer.places(req, {
+    passages: sessions.passages, embed: sessions.embed, windowOf, tree,
+    sentences: typeof sessions.query === 'function' ? (q) => sessions.query(q) : null,
+  }));
+  // A native menu at the pointer for the renderer's own items (term.js's terminal menu): the chosen item's id, or null
+  // when it is dismissed.
+  handle('menu:popup', (event, items, at) => new Promise((resolve) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const list = Array.isArray(items) ? items.slice(0, 30) : [];
+    if (!win || !list.length) { resolve(null); return; }
+    let chosen = null;
+    const menu = Menu.buildFromTemplate(list.map((it) => (it && it.type === 'separator' ? { type: 'separator' }
+      : { label: String(it && it.label), enabled: !(it && it.enabled === false), click: () => { chosen = String(it.id); } })));
+    const p = at && Number.isFinite(at.x) && Number.isFinite(at.y) ? { x: Math.round(at.x), y: Math.round(at.y) } : {};
+    menu.popup({ window: win, ...p, callback: () => resolve(chosen) });
+  }));
+  // the Flow window's own undo, redo or paste: app.js's when no note has the keys (the Edit menu sends it 'undo' and
+  // 'redo'), and term.js's terminal menu, whose Paste goes in as ⌘V does (into xterm's textarea, then its paste handler)
+  on('edit:native', (event, cmd) => {
+    if (cmd === 'undo') event.sender.undo();
+    else if (cmd === 'redo') event.sender.redo();
+    else if (cmd === 'paste') event.sender.paste();
+    else console.warn(`[flow] edit:native: no such edit ${String(cmd).slice(0, 40)}`);
+  });
+  on('window:open', (_event, hash, frame) => openWindow(String(hash || '').replace(/^#/, ''), frameOf(frame)));
+  // A workspace closed while it is popped out (app.js closeWorkspace): its pop-out closes at once, saving what it shows,
+  // with no question about unsaved pages (owner, Nov 1 20:46), and its frame comes back, for an undo to open it there
+  // again. Null when no window holds that workspace.
+  handle('popouts:close', async (_event, space) => {
+    const win = space && typeof space === 'object' && space.ws ? popoutOf({ ws: String(space.ws) }) : null;
+    if (!win) return null;
+    const entry = popouts.get(win);
+    const closed = new Promise((resolve) => win.once('closed', resolve));
+    if (!leaving.has(win)) {
+      closeAnyway.add(win);
+      win.close();
+    }
+    await closed;
+    return { ...entry.bounds, maximized: !!entry.maximized, fullScreen: !!entry.fullScreen };
+  });
+  handle('popouts:list', () => openSpaces());
+  handle('popouts:frames', () => openSpaceFrames());
+  handle('popouts:focus', (_event, space) => {
+    const win = space && typeof space === 'object' && space.ws ? popoutOf({ ws: String(space.ws) }) : null;
+    if (!win || leaving.has(win)) return false;
+    bringForward(win);
+    return true;
+  });
+  handle('dialog:pickFolder', async (event, defaultPath) => {
+    let start = defaultPath ? String(defaultPath) : HOME;
+    if (start === '~' || start.startsWith('~/')) start = path.join(HOME, start.slice(1));
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const r = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'], defaultPath: start, buttonLabel: 'Choose' });
+    return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
+  });
+  handle('clipboard:saveImage', () => saveClipboardImage());
+  handle('clipboard:writeText', (_event, text) => clipboard.writeText(String(text)));
+
+  // A Flow window acts only on the pages it holds.
+  const ownedPage = (event, guestId) => {
+    const guest = webContents.fromId(Number(guestId));
+    const host = guest && !guest.isDestroyed() && guest.getType() === 'webview' ? guest.hostWebContents : null;
+    const page = host && host.id === event.sender.id ? pages.get(guest.id) : null;
+    return page ? { guest, page } : null;
+  };
+  const guestOf = (event, guestId) => {
+    const owned = ownedPage(event, guestId);
+    if (owned) return owned.guest;
+    throw new Error(`flow: no page ${guestId} in this window`);
+  };
+  on('page:visible', (event, guestId, visible) => {
+    const owned = ownedPage(event, guestId);
+    if (!owned) return;
+    const next = visible === true;
+    if (next) owned.page.sleeping = false;
+    if (owned.page.visible === next) return;
+    owned.page.visible = next;
+    for (const win of owned.page.popups) syncPopupVisibility(win, owned.page);
+  });
+  ipcMain.on('page:sleep', (event, guestId, sleeping) => {
+    event.returnValue = false;
+    if (!trusted(event)) {
+      console.warn('[flow] ignored page:sleep from an untrusted sender');
+      return;
+    }
+    const owned = ownedPage(event, guestId);
+    if (!owned) return;
+    if (sleeping === true) {
+      if (owned.page.popups.size || owned.page.openingPopups.size) return;
+      owned.page.sleeping = true;
+    } else owned.page.sleeping = false;
+    event.returnValue = true;
+  });
+  handle('page:allowUnload', (event, guestId) => allowUnload(guestOf(event, guestId)));
+  handle('page:hasUnsavedChanges', (event, guestId) => hasUnsavedChanges(guestOf(event, guestId)));
+  handle('page:zoom', (event, guestId, step) => zoomPage(guestOf(event, guestId), Math.sign(Number(step) || 0)));
+  handle('page:pinch', (event, guestId, p) => pinchPage(guestOf(event, guestId), p));
+  handle('page:setZoom', (event, guestId, level) => setPageZoom(guestOf(event, guestId), Number(level) || 0));
+  handle('page:history', (event, guestId) => pageHistory(guestOf(event, guestId)));
+  handle('page:media', (event, guestId) => mediaFor(guestOf(event, guestId)));
+  handle('page:setMedia', (event, guestId, device, state) => setMedia(guestOf(event, guestId), String(device), String(state)));
+  handle('page:pdfPlace', (event, guestId) => pdfPlace(guestOf(event, guestId)));
+  handle('page:pdfShown', (event, guestId, at) => pdfShown(guestOf(event, guestId), at));
+  on('window:unsaved-shown', (event) => unsavedShown.add(event.sender.id));
+  on('window:flush-shown', (event, shown) => (shown === false ? forgetFlush(event.sender.id) : flushShown.add(event.sender.id)));
+  on('window:pages-flushed', (event, id) => {
+    const f = flushWaits.get(id);
+    if (f && f.wcId === event.sender.id) f.done();
+  });
+  on('window:close-anyway', (event, action) => {
+    if (action === 'quit') {
+      quitAnyway = true;
+      app.quit();
+      return;
+    }
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win) return;
+    closeAnyway.add(win);
+    win.close();
+  });
+  handle('page:restoreNext', (event, src, history) => expectRestore(event.sender.id, String(src), history));
+  on('page:answerExternal', (event, requestId, open) => {
+    const ask = asks.get(requestId);
+    if (!ask || ask.hostId !== event.sender.id) {
+      console.warn(`[flow] answerExternal: no open question ${requestId} for this window`);
+      return;
+    }
+    ask.settle(open === true);
+  });
+  on('page:answerLogin', (event, requestId, answer) => {
+    const login = logins.get(requestId);
+    if (!login || login.hostId !== event.sender.id) {
+      console.warn(`[flow] answerPageLogin: no open sign-in ${requestId} for this window`);
+      return;
+    }
+    login.settle(answer && typeof answer.user === 'string' && typeof answer.password === 'string' ? answer : null);
+  });
+  on('download:workspace', (event, id, wsId) => {
+    const at = going.get(id);
+    if (!at || at.hostId !== event.sender.id || typeof wsId !== 'string' || !wsId) {
+      console.warn(`[flow] download:workspace: no download ${id} started in this window`);
+      return;
+    }
+    at.wsId = wsId;
+  });
+  ipcMain.on('flow:page-navigate', pageNavigating);
+  ipcMain.on('flow:edited', (event) => {
+    if (pages.has(event.sender.id)) touched.add(event.sender.id);
+  });
+  // a page's swipe between pages is tracking (true; asked again while it does) or was cancelled (false): the trackpad's
+  // scroll events are held back from the page meanwhile, as Chrome's history swiper does (guest-preload.js)
+  ipcMain.on('flow:swipe-hold', (event, on) => { if (pages.has(event.sender.id)) touch.holdScroll(!!on); });
+  // a page zoomed before a layer's pinch has that zoom set again as the layer goes (guest-preload.js zoomBack): sent
+  // before the reply to this synchronous message, so it is queued in the page before the page goes on
+  ipcMain.on('flow:zoom-keep', (event, s) => {
+    const guest = event.sender, to = Number(s);
+    if (pages.has(guest.id) && to > 1 && to <= PINCH_MAX) {
+      if (!guest.debugger.isAttached()) guest.debugger.attach('1.3');
+      guest.debugger.sendCommand('Emulation.setPageScaleFactor', { pageScaleFactor: to }).catch((err) => console.warn(`[flow] a page's zoom could not be kept at ${to}: ${err.message}`));
+    }
+    event.returnValue = null;
+  });
+  // a page that two fingers' touch has just scrolled follows that touch's moves (touch.js followTouch)
+  ipcMain.on('flow:touch-follow', (event, id) => { if (pages.has(event.sender.id) && Number.isInteger(id)) touch.followTouch(event.sender, id); });
+  // a page that has just loaded asks whether the trackpad stream runs and how many fingers are down (guest-preload.js)
+  ipcMain.handle('flow:touch-state', (event) => (pages.has(event.sender.id) ? touch.touchState(event.sender.hostWebContents) : null));
+  on('shell:showItemInFolder', (_event, file) => {
+    if (!downloaded.has(file)) {
+      console.warn(`[flow] showItemInFolder refused ${file}: not a file Flow downloaded`);
+      return;
+    }
+    shell.showItemInFolder(file);
+  });
+  on('shell:openExternal', (_event, url) => {
+    if (!/^(https?|mailto):/i.test(url)) {
+      console.warn(`[flow] openExternal refused ${url}`);
+      return;
+    }
+    shell.openExternal(url).catch((e) => console.error(`[flow] could not open ${url}: ${e.message}`));
+  });
+}
+
+// ---------- app ----------
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  store = new Store(app.getPath('userData'), { broadcast: broadcastState, onCorrupt: reportCorruptState, alive: (id) => flowContents.has(id),
+    isMain: (id) => mainContents.has(id), workspaceOf: workspaceOfContents });
+  vmfiles.init({ spawn: pty.sshSpawn, sshRetry: pty.sshRetry, openPath: (f) => shell.openPath(f), cacheDir: path.join(app.getPath('userData'), 'vm-files'), downloads: downloadsDir() });
+  askvm.install({ sessions, rank: require('./rank/flow'), answer: require('./answer'), digests: require('./digests'), pageText: require('./page-text'), store, pty, handle,
+    send: (channel, ...args) => { for (const w of flowWindows()) w.webContents.send(channel, ...args); }, userData: app.getPath('userData') });
+  files.init({ store, home: HOME, vm: vmfiles });
+  spaceAgent.init({ userData: app.getPath('userData') });
+  askRank.init({ sessions, store, userData: app.getPath('userData') });
+  pty.init({ socket: SOCKET, version: app.getVersion(), userData: app.getPath('userData'),
+    notify: (channel, ...args) => { for (const w of flowWindows()) w.webContents.send(channel, ...args); } }).then((env) => {
+    if (env.CLAUDE_CONFIG_DIR) sessions.setClaudeDir(env.CLAUDE_CONFIG_DIR.replace(/^~(?=$|\/)/, HOME));
+    if (env.CLAUDE_CONFIG_DIR) claudeConfigDir = env.CLAUDE_CONFIG_DIR.replace(/^~(?=$|\/)/, HOME);
+    if (env.CODEX_HOME) sessions.setCodexDir(env.CODEX_HOME.replace(/^~(?=$|\/)/, HOME));
+    sessions.setTmux(pty.info());
+  });
+
+  app.on('second-instance', () => {
+    if (openedWhileQuitting()) return;
+    const w = flowWindows()[0];
+    if (!w) {
+      if (app.isReady()) createWindow('', true);
+      return;
+    }
+    if (BACKGROUND) {
+      showInBackground(w);
+      return;
+    }
+    if (w.isMinimized()) w.restore();
+    w.show();
+    w.focus();
+  });
+
+  // Ask reads the store's document as it is when a question comes (notes just typed), not only the file it writes.
+  let searchDoc = null;
+  let searchRev = 0;
+  sessions.setStateFile(path.join(app.getPath('userData'), 'flow-state.json'), () => {
+    if (store.doc !== searchDoc) {
+      searchDoc = store.doc;
+      searchRev += 1;
+    }
+    return { rev: searchRev, doc: searchDoc };
+  });
+  pageTexts.init({ onText: (p) => sessions.pageText(p) });
+  sessions.setPagesFresh(() => pageTexts.refresh());
+  sessions.onIndexed((e) => {
+    for (const w of flowWindows()) w.webContents.send('search:indexed', e);
+  });
+
+  app.whenReady().then(() => {
+    app.setAboutPanelOptions({ applicationName: 'Flow', applicationVersion: app.getVersion(), iconPath: ICON });
+    if (process.platform === 'darwin' && !app.isPackaged) app.dock.setIcon(ICON);
+    // Flow's own authenticator keeps credentials in Flow's login-keychain namespace and asks macOS to verify the owner
+    // before every use. The separate hybrid transport lets the owner use a passkey from a phone.
+    try {
+      app.configureWebAuthn({ hybridTransport: true, platformPasskeys: false, touchID: { useDefaultKeychain: true, promptReason: 'use your Flow passkey on $1' } });
+    } catch (e) {
+      console.error(`[flow] passkeys unavailable: ${e.message}`);
+    }
+    setupPageSession();
+    // Flow holds no port: a sign-in that must come back on a fixed port gets it from the port manager while it waits.
+    portsInstall.ensureRunning({ appPath: app.getAppPath() }).then((r) => {
+      if (r.ok) console.log(`[flow] port manager: ${r.mode} on ${r.socket}, pid ${r.pid}${r.started ? ', started' : ''}`);
+      else console.error(`[flow] the port manager is not running (${r.mode} on ${r.socket}): ${r.error}`);
+    });
+    // before any window can hibernate or wake one (pty waits for it)
+    pty.tidyRecords(knownWindows());
+    setupIpc();
+    space.start({ dir: path.join(app.getPath('userData'), 'space'), call: spaceCall, claudeDir: () => claudeConfigDir || path.join(HOME, '.claude'),
+      pty: { screen: pty.screen, typeInto: pty.typeInto }, pageText, appPath: app.getAppPath(), version: app.getVersion() })
+      .then((r) => console.log(`[flow] workspace agent tools on ${r.socket}`), (e) => console.error(`[flow] the workspace agent's tools are not available: ${e.message}`));
+    buildMenu();
+    touch.start();
+    // Ask's fork tree (forktree.js): which conversations are branches of which, read from the transcripts in its own thread
+    tree.start({ env: pty.ready() });
+    createWindow('', true);
+    if (FULL_DISK_FILES.length) checkFullDisk();
+    // Pop-outs open at the last quit or crash come back where they were; one for a workspace that is gone is dropped.
+    const doc = store.load();
+    const known = new Set(FlowTree.nodes(doc && Array.isArray(doc.ws) ? doc.ws : []).map((w) => w.id));
+    for (const p of store.getPopouts().slice()) {
+      const solo = new URLSearchParams(p.hash).get('solo');
+      if (solo && !known.has(solo)) continue;
+      createWindow(p.hash, false, { ...p.bounds, maximized: p.maximized, fullScreen: p.fullScreen });
+    }
+    savePopouts(false);
+    // Warm the sessions index so the first search is instant.
+    setTimeout(() => {
+      sessions.list().catch((e) => console.error(`[flow] could not index Claude Code sessions: ${e.message}`));
+      digests.start().catch((e) => console.error(`[flow] could not start the conversation records: ${e.message}`));
+    }, 1500);
+  });
+
+  app.on('activate', () => {
+    if (openedWhileQuitting()) return;
+    if (app.isReady() && flowWindows().length === 0) createWindow('', true);
+  });
+
+  // back from System Settings, say
+  app.on('browser-window-focus', () => {
+    if (fullDisk.card) checkFullDisk();
+  });
+
+  app.on('before-quit', (event) => {
+    const wins = flowWindows();
+    if (!quitReady && wins.some((w) => (!quitAnyway && unsavedShown.has(w.webContents.id)) || flushShown.has(w.webContents.id))) {
+      event.preventDefault();
+      if (quitChecking) return;
+      quitChecking = true;
+      (async () => {
+        if (!quitAnyway && !(await mayClose(wins, 'quit'))) return false;
+        quitGone = true;
+        for (const w of BrowserWindow.getAllWindows()) leaveScreen(w);
+        await flushPagesOf(flowWindows());
+        return true;
+      })().then((go) => {
+        quitChecking = false;
+        if (!go) {
+          restartAfterQuit = false;
+          return;
+        }
+        quitReady = true;
+        app.quit();
+      }, (e) => {
+        quitChecking = false;
+        console.error(`[flow] could not ask the windows before quitting, quitting: ${e.message}`);
+        quitReady = true;
+        app.quit();
+      });
+      return;
+    }
+    // The windows close now, in no fixed order, each saving as it goes (no store yet: a second instance quitting).
+    if (store) store.freezeOwners();
+    quitting = true;
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+  });
+
+  let exiting = false;
+  app.on('will-quit', (event) => {
+    if (exiting) {
+      event.preventDefault();
+      return;
+    }
+    // the quit can no longer be called off: only now may the relauncher wait for this process to exit
+    if (restartAfterQuit) {
+      restartAfterQuit = false;
+      relaunchFlow();
+    }
+    try {
+      store.flushPending();
+    } catch (e) {
+      console.error(`[flow] could not save state on quit: ${e.message}`);
+    }
+    try {
+      digests.stop();
+    } catch (e) {
+      console.error(`[flow] could not stop the conversation records: ${e.message}`);
+    }
+    try {
+      sessions.stop();
+    } catch (e) {
+      console.error(`[flow] could not stop the session index: ${e.message}`);
+    }
+    askRank.close();
+    try {
+      vmfiles.shutdown();
+    } catch (e) {
+      console.error(`[flow] could not end the VM file loops: ${e.message}`);
+    }
+    try {
+      touch.stop();
+    } catch (e) {
+      console.error(`[flow] could not stop the trackpad touches: ${e.message}`);
+    }
+    tree.stop().catch((e) => console.error(`[flow] could not stop the fork tree: ${e.message}`));
+    try {
+      askvm.stop();
+    } catch (e) {
+      console.error(`[flow] could not stop Ask's sender: ${e.message}`);
+    }
+    try {
+      space.stop();
+    } catch (e) {
+      console.error(`[flow] could not close the workspace agent's socket: ${e.message}`);
+    }
+    try {
+      portsInstall.stop();
+    } catch (e) {
+      console.error(`[flow] could not let go of the port manager: ${e.message}`);
+    }
+    if (!pty.pending()) return;
+    // Quit only once every terminal client has reported its exit (pty.shutdown says why).
+    event.preventDefault();
+    exiting = true;
+    pty.shutdown()
+      .catch((e) => console.error(`[flow] quit: ${e.message}`))
+      .finally(() => app.exit(0));
+  });
+}
+
