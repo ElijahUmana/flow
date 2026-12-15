@@ -2597,4 +2597,3 @@ if (!app.requestSingleInstanceLock()) {
       .finally(() => app.exit(0));
   });
 }
-
