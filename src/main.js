@@ -865,3 +865,870 @@ function signinPage(u) {
   :root { color-scheme: light dark; }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center;
          font: 14px/1.5 -apple-system, BlinkMacSystemFont, sans-serif; background: Canvas; color: CanvasText; }
+  main { max-width: 46rem; padding: 2rem; }
+  h1 { font-size: 1.25rem; margin: 0 0 .5rem; }
+  p { margin: 0 0 1rem; opacity: .75; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: .35rem .5rem; border-top: 1px solid color-mix(in srgb, CanvasText 15%, transparent); }
+  th { width: 9rem; font-weight: 500; opacity: .7; }
+  td { word-break: break-all; font-family: ui-monospace, monospace; font-size: 12px; }
+</style>
+<main>
+  <h1>${error ? 'the sign-in came back with an error' : 'the sign-in came back'}</h1>
+  <p>${esc(url.pathname)} on port ${url.port}</p>
+  <table>${rows || '<tr><td>no parameters</td></tr>'}</table>
+</main>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
+// A webview's session is set when it is made, so a page or popup that sends itself or a frame to an address of the
+// other kind (a report, or from a report a web page or another file) does not go there: when the owner clicked or
+// typed, its window opens a main frame's address in the same tab with a webview of its own (page.js, 'current-tab').
+// guest: the page it belongs to.
+function keepKind(wc, guest) {
+  if (inFilePages(wc)) wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+  wc.on('will-frame-navigate', (event) => {
+    if (!crossesKind(wc, event.url)) return;
+    event.preventDefault();
+    if (event.isMainFrame && takeActivation(wc)) sendNewWindow(guest, event.url, 'current-tab');
+    else console.warn(`[flow] kept ${event.isMainFrame ? 'a page' : 'a frame'} from loading ${event.url.slice(0, 120)} in place`);
+  });
+  wc.on('will-redirect', (event) => {
+    if (!crossesKind(wc, event.url)) return;
+    event.preventDefault();
+    console.warn(`[flow] stopped a redirect to ${event.url.slice(0, 120)}`);
+  });
+}
+
+const pages = new Map();   // guest id -> page state
+
+function hardenGuest(guest) {
+  const id = guest.id;
+  const page = { zoom: null, intent: null, blockedAt: 0, allowedUntil: 0, asked: {}, using: {}, visible: false, sleeping: false,
+    popups: new Set(), openingPopups: new Set() };   // asked/using: a media device the site requested / has live
+  pages.set(id, page);
+  const restore = nextRestore;
+  nextRestore = null;
+  if (restore) {
+    guest.once('did-attach', () => {
+      guest.navigationHistory.restore({ index: restore.index, entries: restore.entries }).catch((e) => {
+        // the page went away while its entry loaded (its window closed, or a quit): nothing to load it into
+        if (guest.isDestroyed()) return;
+        console.warn(`[flow] could not restore the history of ${restore.src}: ${e.message}`);
+        guest.loadURL(restore.src).catch((err) => console.warn(`[flow] could not load ${restore.src}: ${err.message}`));
+      });
+    });
+  }
+  trackActivation(guest);
+  keepKind(guest, guest);
+  guest.setWindowOpenHandler((details) => openFromPage(guest, details, guest));
+  guest.on('did-create-window', (win) => hardenPopup(win, guest));
+  guest.on('context-menu', (_event, params) => guestContextMenu(guest, params));
+  guest.on('login', (event, details, authInfo, callback) => {
+    if (!details.isMainFrame || authInfo.isProxy) return;
+    event.preventDefault();
+    askLogin(guest, details.url, !details.firstAuthAttempt, callback);
+  });
+  // A page guarding unsaved typing never stops a navigation (owner, Nov 1 20:47): it goes on, and the page's own
+  // unload handlers run, as after Chrome's Leave. Closing is the window's (page.js keeps such a page 10 s).
+  guest.on('will-prevent-unload', (event) => event.preventDefault());
+  guest.on('did-navigate', () => {
+    if (page.zoom !== null) guest.send('flow:zoom', page.zoom);
+  });
+  guest.on('destroyed', () => {
+    pages.delete(id);
+    page.openingPopups.clear();
+    for (const win of page.popups) if (!win.isDestroyed()) win.destroy();
+    page.popups.clear();
+    for (const ask of asks.values()) if (ask.guestId === id) ask.settle(false);
+    for (const login of logins.values()) if (login.guestId === id) login.settle(null);
+  });
+}
+
+// A tab comes back after a quit or a crash with its back/forward history and scroll (principle 5): the window keeps
+// pageHistory() with the tab, and before it inserts the restored tab's webview it calls restorePageNext(src, history).
+// That webview then loads nothing itself (Chromium restores history only into a page that has loaded nothing): its
+// guest gets the history at did-attach. Electron creates the guest right after will-attach-webview, in the same call.
+const HISTORY_MAX = 15;
+function pageHistory(guest) {
+  const h = guest.navigationHistory;
+  const all = h.getAllEntries();
+  const index = h.getActiveIndex();
+  const from = Math.max(0, Math.min(index - 9, all.length - HISTORY_MAX));
+  return { index: index - from, entries: all.slice(from, from + HISTORY_MAX).map(({ url, title, pageState }) => ({ url, title, pageState })) };
+}
+
+// Where Chromium's PDF viewer shows a page's PDF, and putting it back there after a restart. The viewer runs in an
+// extension frame inside the page's guest, which only main can reach; viewport_ is the viewer's own object, so each call
+// checks it is there (null or false when not).
+const PDF_VIEWER = 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/';
+const pdfFrame = (guest) => guest.mainFrame.framesInSubtree.find((f) => f.url.startsWith(PDF_VIEWER)) || null;
+
+async function pdfPlace(guest) {
+  const f = pdfFrame(guest);
+  if (!f) return null;
+  return f.executeJavaScript(`(() => { const p = document.querySelector('pdf-viewer')?.viewport_;
+    return p && p.position ? { x: p.position.x, y: p.position.y } : null; })()`);
+}
+
+// Once a page's PDF has loaded: the viewer's thumbnails pane closes (once, with the viewer's own toggle, so its ≡ opens it
+// again), then a place kept from before a restart is set. Closing the pane lays the pages out again, and the viewer cuts
+// a place short until its pages are laid out, so the place is done once it has held on two tries in a row (every 200 ms,
+// for up to 6 s).
+async function pdfShown(guest, at) {
+  const place = at && Number.isFinite(at.x) && Number.isFinite(at.y) ? { x: Number(at.x), y: Number(at.y) } : null;
+  let toggled = false;
+  let held = 0;
+  let failure = null;
+  for (let i = 0; i < 30 && !guest.isDestroyed(); i++) {
+    const f = pdfFrame(guest);
+    const r = f && await f.executeJavaScript(`(() => {
+      const v = document.querySelector('pdf-viewer'), p = v && v.viewport_;
+      if (!p || typeof p.setPosition !== 'function') return null;
+      if (${!toggled} && !v.sidenavCollapsed_ && typeof v.onSidenavToggleClick_ === 'function') {
+        v.onSidenavToggleClick_();
+        return { toggled: true };
+      }
+      const there = ${place ? `Math.abs(p.position.x - ${place.x}) < 2 && Math.abs(p.position.y - ${place.y}) < 2` : 'true'};
+      if (!there) p.setPosition(${place ? `{ x: ${place.x}, y: ${place.y} }` : 'p.position'});
+      return { there };
+    })()`).catch((e) => {
+      failure = e;
+      return null;
+    });
+    if (r && r.toggled) toggled = true;
+    held = r && r.there ? held + 1 : 0;
+    if (held >= 2) return true;
+    await new Promise((res) => setTimeout(res, 200));
+  }
+  if (failure) console.warn(`[flow] could not set up a page's PDF (pane, place): ${failure.message}`);
+  return false;
+}
+
+const restores = new Map();   // host webContents id -> [{ src, history, at }] waiting for their webview (10 s at most)
+let nextRestore = null;       // set by will-attach-webview, taken by the guest it creates
+
+function expectRestore(hostId, src, history) {
+  const entries = history && Array.isArray(history.entries) ? history.entries : [];
+  const index = history && history.index;
+  const ok = entries.length > 0 && entries.length <= 50 && Number.isInteger(index) && index >= 0 && index < entries.length &&
+    entries.every((e) => e && typeof e.url === 'string' && /^(https?|flow-file):/i.test(e.url) && (e.title == null || typeof e.title === 'string') &&
+      (e.pageState == null || (typeof e.pageState === 'string' && e.pageState.length < 262144)));
+  if (!ok) return false;
+  const list = (restores.get(hostId) || []).filter((r) => Date.now() - r.at < 10000);
+  list.push({ src, at: Date.now(), history: { index, entries: entries.map(({ url, title, pageState }) => (pageState ? { url, title: title || '', pageState } : { url, title: title || '' })) } });
+  restores.set(hostId, list);
+  return true;
+}
+
+function takeRestore(hostId, src) {
+  const waiting = (restores.get(hostId) || []).filter((r) => Date.now() - r.at < 10000);
+  const at = src ? waiting.findIndex((r) => r.src === src) : -1;
+  const found = at >= 0 ? waiting.splice(at, 1)[0] : null;
+  if (waiting.length) restores.set(hostId, waiting);
+  else restores.delete(hostId);
+  if (!found) return null;
+  // One saved before pages kept their kind may hold both: it keeps those of its page's.
+  const { index, entries } = found.history;
+  const kept = entries.filter((e) => isFilePage(e.url) === isFilePage(src));
+  const active = kept.indexOf(entries[index]);
+  return active >= 0 ? { src, index: active, entries: kept } : null;
+}
+
+// A page guarding unsaved changes (beforeunload) gets no dialog: the navigation stops and the page's window asks
+// inline (page:unload-blocked). Leave calls allowUnload: the next unload of that page goes through for 10 s, and main
+// repeats the navigation if the page started it (a link or a script; the guest preload sends where it was going) or
+// the page's context menu did; otherwise allowUnload resolves false and the window repeats its own action.
+function navigatePage(guest, run) {
+  const page = pages.get(guest.id);
+  if (page) page.intent = { at: Date.now(), run };
+  run();
+}
+
+function pageNavigating(event, to) {
+  const guest = event.sender;
+  const page = pages.get(guest.id);
+  if (!page || !event.senderFrame || event.senderFrame.parent || !to || typeof to !== 'object') {
+    console.warn('[flow] ignored flow:page-navigate from a sender that is not a page');
+    return;
+  }
+  let run = null;
+  if (to.type === 'reload') run = () => guest.reload();
+  else if (to.type === 'traverse' && Number.isInteger(to.delta)) run = () => guest.navigationHistory.goToOffset(to.delta);
+  else if ((to.type === 'push' || to.type === 'replace') && /^https?:/i.test(to.url)) {
+    run = crossesKind(guest, to.url) ? () => sendNewWindow(guest, to.url, 'current-tab')
+      : () => guest.loadURL(to.url).catch((e) => console.warn(`[flow] could not go on to ${to.url}: ${e.message}`));
+  }
+  page.intent = run && { at: Date.now(), run };
+}
+
+function allowUnload(guest) {
+  const page = pages.get(guest.id);
+  page.allowedUntil = Date.now() + 10000;
+  const intent = page.intent;
+  page.intent = null;
+  if (!intent || Math.abs(intent.at - page.blockedAt) > 1000) return false;
+  intent.run();
+  return true;
+}
+
+// Closing a page destroys its webview, which never asks the page, so the window asks first. Each frame answers by
+// Chromium's rule: its guard counts only once the frame has had user activation. The page's own handlers run, as they
+// do in Chrome when the user picks Stay.
+const UNSAVED_CHECK = `(() => {
+  const e = document.createEvent('BeforeUnloadEvent');
+  e.initEvent('beforeunload', false, true);
+  dispatchEvent(e);
+  return navigator.userActivation.hasBeenActive && (e.defaultPrevented || !!e.returnValue);
+})()`;
+
+function within(ms, promise) {
+  let timer;
+  const late = new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new Error(`no answer in ${ms} ms`)), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+// Quitting, or closing a Flow window, destroys its pages without asking them (Electron never runs a webview's
+// beforeunload then). A Flow window that shows unsaved pages (flow.onUnsavedPages) is asked first: when one of its
+// pages has unsaved changes the quit or close waits, the window gets window:unsaved-pages { action, pages }, and
+// flow.closeAnyway(action) goes on. A window that does not listen closes as it always did.
+const unsavedShown = new Set();   // webContents ids of Flow windows listening for window:unsaved-pages
+const closeAnyway = new WeakSet();   // Flow windows the owner closes with unsaved pages: not asked again
+const closeNow = new WeakSet();   // Flow windows that were asked and saved what they show: their close goes on
+let quitAnyway = false;
+let quitChecking = false;
+let quitReady = false;   // every window was asked: the quit goes on
+let quitGone = false;    // the quit has taken the windows off the screen: nothing can be shown any more
+let startAgain = false;  // the owner opened Flow again while it was quitting
+
+// Flow opened again (a second launch, or a Dock click on macOS) once a quit has taken the windows away: this instance
+// is on its way out and that quit cannot be undone, so a new one starts once it has exited, with what it saved.
+function openedWhileQuitting() {
+  if (!quitGone && !quitting) return false;
+  if (!startAgain) {
+    startAgain = true;
+    app.relaunch();
+    console.log('[flow] opened again while quitting: Flow starts again once it has exited');
+  }
+  return true;
+}
+
+// Then a window that saves what it shows (flow.onFlushPages: its pages read their scroll and the state is written) is
+// asked to, and the quit or close waits for its answer, at most FLUSH_WAIT_MS.
+const flushShown = new Set();   // webContents ids of Flow windows listening for window:flush-pages
+const flushWaits = new Map();   // request id -> { wcId, done }
+const FLUSH_WAIT_MS = 2000;
+let flushSeq = 0;
+const shownPages = (pages) => (Array.isArray(pages) ? pages.map(String) : null);
+
+function flushPagesOf(wins) {
+  return Promise.all(wins.filter((w) => !w.isDestroyed() && flushShown.has(w.webContents.id)).map((w) => new Promise((resolve) => {
+    const id = ++flushSeq;
+    const wcId = w.webContents.id;
+    const timer = setTimeout(() => {
+      flushWaits.delete(id);
+      console.error(`[flow] window ${wcId} did not save what it shows within ${FLUSH_WAIT_MS} ms; going on`);
+      resolve();
+    }, FLUSH_WAIT_MS);
+    flushWaits.set(id, { wcId, done: () => { clearTimeout(timer); flushWaits.delete(id); resolve(); } });
+    w.webContents.send('window:flush-pages', id);
+  })));
+}
+
+function forgetFlush(wcId) {
+  flushShown.delete(wcId);
+  for (const f of [...flushWaits.values()]) if (f.wcId === wcId) f.done();
+}
+
+const guestsOf = (win) => webContents.getAllWebContents().filter((w) => w.getType() === 'webview' && !w.isDestroyed() && w.hostWebContents &&
+  w.hostWebContents.id === win.webContents.id);
+
+// Once nothing needs asking, a window on its way out (its close, or a quit) leaves the screen at once and saves what it
+// shows behind it. Hidden, its renderer and pages would be throttled as background pages, so they stop being throttled
+// first; its frame is read before it hides.
+const leaving = new WeakSet();
+const readFrame = new WeakMap();   // Flow window -> reads its frame (bounds, maximized, full screen) into what is kept of it
+
+function leaveScreen(win) {
+  if (win.isDestroyed() || leaving.has(win)) return;
+  for (const wc of [win.webContents, ...guestsOf(win)]) wc.setBackgroundThrottling(false);
+  // macOS would leave a full-screen window's Space behind, empty, if the window hid: that one goes as it closes.
+  if (win.isFullScreen()) return;
+  const read = readFrame.get(win);
+  if (read) read();
+  leaving.add(win);
+  win.hide();
+}
+
+async function unsavedPagesOf(win) {
+  const guests = guestsOf(win).filter((g) => touched.has(g.id));
+  const flags = await Promise.all(guests.map((g) => hasUnsavedChanges(g)));
+  return guests.filter((g, i) => flags[i] && !g.isDestroyed()).map((g) => ({ guestId: g.id, url: g.getURL(), title: g.getTitle() }));
+}
+
+// Whether those windows may close now; each one holding unsaved pages is told instead.
+async function mayClose(wins, action) {
+  const asked = wins.filter((w) => !w.isDestroyed() && unsavedShown.has(w.webContents.id));
+  const found = await Promise.all(asked.map((w) => unsavedPagesOf(w)));
+  let held = false;
+  asked.forEach((w, i) => {
+    if (!found[i].length || w.isDestroyed()) return;
+    held = true;
+    w.webContents.send('window:unsaved-pages', { action, pages: found[i] });
+  });
+  return !held;
+}
+
+async function hasUnsavedChanges(guest) {
+  const answers = await Promise.all(guest.mainFrame.framesInSubtree.map((frame) => within(1000, frame.executeJavaScript(UNSAVED_CHECK)).catch((e) => {
+    console.warn(`[flow] could not ask ${frame.url} about unsaved changes: ${e.message}`);
+    return false;
+  })));
+  return answers.includes(true);
+}
+
+// Zoom is per page. Chromium zooms every page of a site together (webContents.setZoomLevel), so the guest preload
+// zooms only its own page (webFrame.setZoomLevel), and main sets it again for each new document of the page.
+const ZOOM_FACTORS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5];   // Chrome's steps
+const levelOf = (factor) => Math.log(factor) / Math.log(1.2);
+
+function setPageZoom(guest, level) {
+  const page = pages.get(guest.id);
+  page.zoom = Math.min(Math.max(level, levelOf(ZOOM_FACTORS[0])), levelOf(ZOOM_FACTORS[ZOOM_FACTORS.length - 1]));
+  guest.send('flow:zoom', page.zoom);
+  return page.zoom;
+}
+
+function zoomPage(guest, step) {
+  const page = pages.get(guest.id);
+  // ⌘0 takes a pinch away too, as Chrome's reset does (components/zoom/page_zoom.cc: the default zoom level and
+  // SetPageScale(1)); only a page pinched before has one
+  if (step === 0 && page.pinchReady) {
+    if (!guest.debugger.isAttached()) guest.debugger.attach('1.3');
+    guest.debugger.sendCommand('Emulation.setPageScaleFactor', { pageScaleFactor: 1 }).catch((err) => console.warn(`[flow] ⌘0 could not take a page's pinch away: ${err.message}`));
+  }
+  const factor = 1.2 ** (page.zoom || 0);
+  let next = 1;
+  if (step > 0) next = ZOOM_FACTORS.find((f) => f > factor + 0.001) || factor;
+  else if (step < 0) next = ZOOM_FACTORS.findLast((f) => f < factor - 0.001) || factor;
+  return setPageZoom(guest, levelOf(next));
+}
+
+// A two-finger pinch over a page zooms inside it as Chrome's does (MAC_NOTES 58 b): the page is magnified, not laid out
+// again, and the point under the fingers stays under them. A webview never applies the pinch its guest receives, so main
+// sets Chromium's own page scale on the guest's debugger and moves its visual viewport to keep that point still. From 1x
+// (Chrome does not pinch below the page's own size) to 5x; a new document starts at 1x, as in Chrome.
+const PINCH_MAX = 5;
+const PINCH_GAIN = 0.01;   // a ctrl+wheel delta of -100 px (Chromium's trackpad pinch) is e^1 ≈ 2.7x
+async function pinchPage(guest, p) {
+  const page = pages.get(guest.id);
+  if (!page || guest.isDestroyed()) return null;
+  // set: straight to a scale, at a place (ox, oy)
+  if (p && p.set !== undefined) {
+    const to = Math.min(PINCH_MAX, Math.max(1, Number(p.set)));
+    const ox = Number(p.ox), oy = Number(p.oy);
+    if (!Number.isFinite(to) || !Number.isFinite(ox) || !Number.isFinite(oy)) return null;
+    if (!guest.debugger.isAttached()) guest.debugger.attach('1.3');
+    await guest.debugger.sendCommand('Emulation.setPageScaleFactor', { pageScaleFactor: to });
+    guest.send('flow:pinch-anchor', { x: ox, y: oy });
+    return to;
+  }
+  const d = Number(p && p.deltaY);
+  const x = Number(p && p.x);
+  const y = Number(p && p.y);
+  const vv = p && p.vv;
+  if (!Number.isFinite(d) || !Number.isFinite(x) || !Number.isFinite(y) || !vv || !(vv.s > 0)) return null;
+  const from = vv.s;
+  const to = Math.min(PINCH_MAX, Math.max(1, from * Math.exp(-d * PINCH_GAIN)));
+  if (Math.abs(to - from) < 1e-4) return from;
+  // the page point under the fingers, in the layout viewport: it must be under the same screen point at the new scale
+  const ox = vv.ox + x / from - x / to;
+  const oy = vv.oy + y / from - y / to;
+  if (!page.pinchReady) {
+    await guest.setVisualZoomLevelLimits(1, PINCH_MAX);
+    // Chromium applies the guest's limits to its host window too: Flow's own window would then take every pinch that
+    // goes past the page's most and magnify the whole board (owner, Nov 8 22:20). Flow's window never magnifies.
+    const host = guest.hostWebContents;
+    if (host && !host.isDestroyed()) await host.setVisualZoomLevelLimits(1, 1);
+    page.pinchReady = true;
+  }
+  if (!guest.debugger.isAttached()) guest.debugger.attach('1.3');
+  await guest.debugger.sendCommand('Emulation.setPageScaleFactor', { pageScaleFactor: to });
+  guest.send('flow:pinch-anchor', { x: ox, y: oy });
+  return to;
+}
+
+// A link to another app (zoommtg:, slack:, ...) opens only after the page's window asked inline (page:open-external,
+// answered by answerExternal); no answer in 60 s is no. mailto: opens at once.
+const asks = new Map();
+let lastAsk = 0;
+const isAppLink = (url) => /^[a-z][a-z0-9+.-]*:/i.test(url) &&
+  !/^(https?|mailto|file|flow-file|javascript|data|blob|about|chrome|chrome-extension|chrome-untrusted|devtools|view-source|filesystem|ws|wss):/i.test(url);
+
+function askExternal(guest, url, answer) {
+  const host = guest.hostWebContents;
+  if (!host || host.isDestroyed()) {
+    console.warn(`[flow] blocked a page link to ${url}: its window is gone`);
+    answer(false);
+    return;
+  }
+  const requestId = ++lastAsk;
+  const timer = setTimeout(() => {
+    console.warn(`[flow] no answer about opening ${url} in 60 s, not opened`);
+    settle(false);
+  }, 60000);
+  function settle(open) {
+    clearTimeout(timer);
+    asks.delete(requestId);
+    answer(open);
+  }
+  asks.set(requestId, { hostId: host.id, guestId: guest.id, settle });
+  host.send('page:open-external', { guestId: guest.id, url, requestId });
+}
+
+// A site's own sign-in on a page (HTTP auth): its window asks for a name and password in the page's area (page:login,
+// answered by answerPageLogin; again: the last ones did not work) and the answer goes to the site. A page that starts
+// another navigation or goes away, or no answer in 5 minutes, answers nothing, and the site's own page shows. A proxy's
+// or a frame's sign-in is not asked. The name and password are never logged or kept.
+const logins = new Map();   // request id -> { hostId, guestId, settle }
+function askLogin(guest, url, again, callback) {
+  const host = guest.hostWebContents;
+  if (!host || host.isDestroyed()) {
+    callback();
+    return;
+  }
+  const requestId = ++lastAsk;
+  const away = (details) => { if (details.isMainFrame && !details.isSameDocument) settle(null); };
+  const timer = setTimeout(() => settle(null), 300000);
+  function settle(answer) {
+    if (!logins.delete(requestId)) return;
+    clearTimeout(timer);
+    if (!guest.isDestroyed()) guest.off('did-start-navigation', away);
+    if (answer) callback(answer.user, answer.password);
+    else callback();
+  }
+  logins.set(requestId, { hostId: host.id, guestId: guest.id, settle });
+  guest.on('did-start-navigation', away);
+  host.send('page:login', { guestId: guest.id, requestId, host: new URL(url).host, again });
+}
+
+// Page downloads go straight into the downloads folder, no dialog, "name (1).ext" on a clash (dev and test runs with
+// FLOW_USER_DATA keep them in userData/Downloads). When one starts, its page's window is told (download:started) and
+// says which workspace the page is in (download:workspace). When it is done, the page's tab shows it (page:download)
+// and it lands in that workspace's downloads however the tab ended (download:done, to the page's window, or to the
+// main window when that one has closed).
+const downloaded = new Set();   // files Flow saved, the only paths showItemInFolder opens
+const reserved = new Set();     // paths of downloads still running
+const going = new Map();        // download id -> { hostId: the page's window, wsId: its workspace once that window says }
+let downloadSeq = 0;
+const downloadsDir = () => (process.env.FLOW_USER_DATA ? path.join(app.getPath('userData'), 'Downloads') : app.getPath('downloads'));
+
+function downloadPath(name) {
+  const dir = downloadsDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const ext = path.extname(name);
+  const base = path.basename(name, ext) || 'download';
+  let file = path.join(dir, base + ext);
+  for (let n = 1; fs.existsSync(file) || reserved.has(file); n++) file = path.join(dir, `${base} (${n})${ext}`);
+  return file;
+}
+
+function trackDownload(item, wc) {
+  const file = downloadPath(path.basename(item.getFilename() || 'download'));
+  reserved.add(file);
+  item.setSavePath(file);
+  const id = ++downloadSeq;
+  const guestId = wc && !wc.isDestroyed() && wc.getType() === 'webview' ? wc.id : null;
+  const host = guestId == null ? null : wc.hostWebContents;
+  const at = { hostId: host ? host.id : null, wsId: null };
+  going.set(id, at);
+  if (host && !host.isDestroyed()) host.send('download:started', { id, guestId });
+  item.once('done', (_event, state) => {
+    reserved.delete(file);
+    going.delete(id);
+    if (state === 'completed') downloaded.add(file);
+    const d = { id, url: item.getURL(), file, state, bytes: item.getReceivedBytes() };
+    const hostLive = !!host && !host.isDestroyed();
+    if (hostLive && !wc.isDestroyed()) host.send('page:download', { ...d, guestId });
+    const main = flowWindows().find((w) => mainContents.has(w.webContents.id));
+    const to = hostLive ? host : main && main.webContents;
+    if (to && at.wsId) to.send('download:done', { ...d, wsId: at.wsId });
+    if (state !== 'completed') console.warn(`[flow] download of ${item.getURL()} ${state}`);
+  });
+}
+
+// Chromium writes cookies to disk about every 30 s, so a crash could lose a login made just before it: changes are
+// written within 2 s. Session cookies (no expiry) would end at every quit: they are kept for 30 days instead, so
+// logins come back after a quit or a reboot, as with Chrome's "continue where you left off". SameSite=None ones are
+// left alone: Electron's cookie API does not say whether a cookie is partitioned (CHIPS, a third-party frame's cookie
+// kept per top-level site), and a copy would be unpartitioned, sent to that site from every page that embeds it.
+const SESSION_COOKIE_DAYS = 30;
+function keepSessionCookie(ses, c) {
+  const host = c.domain.replace(/^\./, '');
+  const details = { url: `${c.secure ? 'https' : 'http'}://${host}${c.path || '/'}`, name: c.name, value: c.value, path: c.path,
+    secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite, expirationDate: Date.now() / 1000 + SESSION_COOKIE_DAYS * 86400 };
+  if (!c.hostOnly) details.domain = c.domain;
+  ses.cookies.set(details).catch((e) => console.error(`[flow] could not keep the session cookie ${c.name} of ${host}: ${e.message}`));
+}
+
+const PROMPTED = new Set(['media', 'geolocation', 'notifications', 'clipboard-read', 'midi', 'midiSysex', 'display-capture']);
+const ALLOWED = new Set(['fullscreen', 'clipboard-sanitized-write', 'pointerLock', 'window-management']);
+const decisions = new Map();   // `${origin} ${permission}` -> boolean, the user's answers, kept in the state file
+const crossOriginFrame = (frame, top) => !!top && originOf(frame) !== originOf(top);
+
+// The microphone and the camera are answered apart (media:audio, media:video), as in Chrome.
+function permissionKeys(origin, permission, mediaTypes) {
+  if (permission === 'media' && mediaTypes.length) return mediaTypes.map((t) => `${origin} media:${t}`);
+  return [`${origin} ${permission}`];
+}
+
+// A site the owner allowed still gets nothing until macOS has granted Flow the device; macOS only shows its own
+// prompt when Flow asks it, so ask on the first allowed use (MAC_NOTES 41 b).
+async function macMedia(mediaTypes) {
+  if (process.platform !== 'darwin') return true;
+  const devices = mediaTypes.filter((t) => t === 'video' || t === 'audio').map((t) => (t === 'video' ? 'camera' : 'microphone'));
+  for (const device of devices) {
+    const status = systemPreferences.getMediaAccessStatus(device);
+    if (status === 'granted') continue;
+    if (status !== 'not-determined') {
+      console.warn(`[flow] macOS has ${status} Flow's ${device}; turn it on in System Settings > Privacy & Security > ${device === 'camera' ? 'Camera' : 'Microphone'}`);
+      return false;
+    }
+    if (!(await systemPreferences.askForMediaAccess(device))) return false;
+  }
+  return true;
+}
+
+// A page's camera and microphone answers, for the small control in its address bar, and that control's own answers. A
+// preference (MAC_NOTES 41 b, owner: "turn off my camera"): off is kept for the site and refused before the site can ask,
+// on is kept too. It is the same map the dialog writes, so the next ask matches whichever way the owner last chose.
+const MEDIA = ['media:video', 'media:audio'];
+const mediaDevices = (key) => (key === 'media:video' ? ['video'] : key === 'media:audio' ? ['audio'] : []);
+function mediaState(origin) {
+  return Object.fromEntries(MEDIA.map((m) => {
+    const v = decisions.get(`${origin} ${m}`);
+    return [m === 'media:video' ? 'camera' : 'microphone', v === true ? 'on' : v === false ? 'off' : 'ask'];
+  }));
+}
+// The OS gate is the stricter one, so a site answer of "on" still reads off when macOS has the device blocked.
+function macState(device) {
+  if (process.platform !== 'darwin' || !systemPreferences.getMediaAccessStatus) return 'ask';
+  const status = systemPreferences.getMediaAccessStatus(device);
+  return status === 'granted' ? 'ask' : status === 'not-determined' ? 'ask' : 'off';
+}
+async function setMedia(guest, device, state) {
+  const kind = device === 'camera' ? 'media:video' : device === 'microphone' ? 'media:audio' : null;
+  if (!kind) throw new Error(`flow: no device ${device}`);
+  const origin = mediaOrigin(guest);
+  if (!origin) throw new Error('flow: this page has no site to answer for');
+  const key = `${origin} ${kind}`;
+  if (state === 'ask') decisions.delete(key);
+  else decisions.set(key, state === 'on');
+  store.setPermissions(Object.fromEntries(decisions));
+  if (state === 'on' && process.platform === 'darwin' && systemPreferences.getMediaAccessStatus) {
+    const os = systemPreferences.getMediaAccessStatus(device);
+    if (os === 'not-determined' && systemPreferences.askForMediaAccess) {
+      if (!(await systemPreferences.askForMediaAccess(device))) {
+        decisions.set(key, false);
+        store.setPermissions(Object.fromEntries(decisions));
+        return mediaState(origin);
+      }
+    } else if (os !== 'granted') {
+      decisions.set(key, false);
+      store.setPermissions(Object.fromEntries(decisions));
+    }
+  }
+  mediaChanged(guest);
+  return mediaState(origin);
+}
+// The control in the address bar repaints whenever the site asks, so a fresh ask shows up without a reload.
+function mediaChangedOnly(guest) {
+  const p = guest && pages.get(guest.id);
+  if (p) { const now = Date.now(); p.using.camera = now; p.using.microphone = now; }
+  mediaChanged(guest);
+}
+function mediaChanged(guest) {
+  const host = guest && guest.hostWebContents;
+  if (host && !host.isDestroyed()) host.send('page:media-changed');
+}
+// `asked` is what the control's visibility turns on: a site that asked and was not yet answered for a device, or has an
+// answer, shows it; a site that never asked stays bare (a file page included, whose origin is null).
+function mediaFor(guest) {
+  const origin = mediaOrigin(guest);
+  const p = pages.get(guest.id);
+  const now = Date.now();
+  const asked = { camera: !!(p && p.asked.video), microphone: !!(p && p.asked.audio) };
+  // `live`: the site is holding the device now, or was answered under a second ago (a grant takes a moment to apply).
+  const live = { camera: !!p && now - (p.using.camera || 0) < 4000, microphone: !!p && now - (p.using.microphone || 0) < 4000 };
+  return { origin, ...mediaState(origin), asked, live, mac: { camera: macState('camera'), microphone: macState('microphone') } };
+}
+// A page's own answer key. A file page has no origin, so it is keyed on its file: URL (the same page reopened gets the
+// same answers, and no other page inherits them).
+const mediaOrigin = (guest) => { const o = originOf(guest.getURL()); return o && o !== 'null' ? o : (guest.getURL() || '').replace(/#.*$/, ''); };
+function originOf(u) {
+  try { return new URL(u).origin; } catch { return ''; }
+}
+function permissionLabel(permission, details) {
+  if (permission === 'media') {
+    const types = details.mediaTypes || [];
+    if (types.includes('video') && types.includes('audio')) return 'use your camera and microphone';
+    if (types.includes('video')) return 'use your camera';
+    return 'use your microphone';
+  }
+  return {
+    geolocation: 'know your location',
+    notifications: 'show notifications',
+    'clipboard-read': 'read your clipboard',
+    midi: 'use your MIDI devices',
+    midiSysex: 'use your MIDI devices',
+    'display-capture': 'record your screen',
+  }[permission] || permission;
+}
+
+// A workspace file's HTML page (a report) runs in a session of its own that reaches no network: its proxy goes nowhere,
+// loopback included, and its WebRTC may only use the proxy. No page policy covers WebRTC: STUN over UDP and TURN over
+// TCP would reach the network from any frame of the page, a blank frame it makes included. Its pages are served only
+// once it is cut off. Pages of either kind keep it (keepKind).
+const FILE_PAGES = 'persist:flow-files';
+const isFilePage = (url) => /^flow-file:[^?#]*\.html?(?:[?#]|$)/i.test(url || '');
+const inFilePages = (wc) => wc.session === session.fromPartition(FILE_PAGES);
+const crossesKind = (wc, url) => (inFilePages(wc) ? /^(?:https?|flow-file):/i.test(url) && !isFilePage(url) : isFilePage(url));
+
+const SECURE_URLS = { urls: ['https://*/*'] };
+const GOOGLE_SIGN_IN = /^https:\/\/accounts\.(?:google|youtube)\.com\//i;
+
+// Electron's network stack sends no client hints with a navigation, which Chrome always does, so this adds Chrome's
+// low-entropy hints to every https request and the high-entropy ones an origin asked for with Accept-CH.
+function addClientHints(ses) {
+  // Electron keeps one listener per webRequest event. This owns these two slots for persist:flow.
+  const { low, high } = chromeHints();
+  const lowHints = Object.entries(low).map(([name, value]) => ({ name, value, lower: name.toLowerCase() }));
+  const highHints = new Map(Object.entries(high).map(([name, value]) => [name.toLowerCase(), { name, value }]));
+  const accepted = new Map();
+  ses.webRequest.onHeadersReceived(SECURE_URLS, (details, callback) => {
+    const origin = new URL(details.url).origin;
+    let found = false;
+    let cleared = false;
+    const requested = new Set();
+    for (const [name, entries] of Object.entries(details.responseHeaders || {})) {
+      const lower = name.toLowerCase();
+      const values = Array.isArray(entries) ? entries : [entries];
+      if (lower === 'clear-site-data' && values.some((value) => /(?:^|,)\s*"(?:clientHints|\*)"\s*(?:,|$)/i.test(String(value)))) cleared = true;
+      if (lower !== 'accept-ch') continue;
+      found = true;
+      for (const value of values) {
+        for (const token of String(value).split(',')) {
+          const normalized = token.trim().toLowerCase();
+          if (normalized) requested.add(normalized);
+        }
+      }
+    }
+    if (cleared) accepted.delete(origin);
+    else if (found) accepted.set(origin, requested);
+    callback({});
+  });
+  ses.webRequest.onBeforeSendHeaders(SECURE_URLS, (details, callback) => {
+    const headers = details.requestHeaders;
+    const present = new Map(Object.keys(headers).map((name) => [name.toLowerCase(), name]));
+    for (const { name, value, lower } of lowHints) {
+      if (present.has(lower)) headers[present.get(lower)] = value; else headers[name] = value;
+    }
+    for (const token of accepted.get(new URL(details.url).origin) || []) {
+      const hint = highHints.get(token);
+      if (!hint) continue;
+      if (present.has(token)) headers[present.get(token)] = hint.value; else headers[hint.name] = hint.value;
+    }
+    if (GOOGLE_SIGN_IN.test(details.url)) headers[present.get('user-agent') || 'User-Agent'] = ELECTRON_UA;
+    callback({ requestHeaders: headers });
+  });
+}
+
+// A guest webview is created from webPreferences, so it keeps Chromium's own agent and brand list whatever the session
+// says: Google then sees an engine with no Chrome brand and refuses the sign-in. Set the same identity on the guest and
+// on its own debugger, which is what Chromium builds the client hints from.
+// A cross-site iframe (its own renderer) and a worker take the override only from a debugging session of their own.
+// Without one, DataDome's check at captcha-delivery.com and Cloudflare's Turnstile, both cross-site iframes, read a Chrome
+// agent beside Electron's brand list with no "Google Chrome" and other languages, and neimanmarcus.com refused the page
+// (measured on the Mac, Nov 9). So each one is attached as it starts, held until it has the same identity, and let run;
+// an iframe's own iframes and workers are followed the same way. A popup a page opens (a sign-in window, hardenPopup)
+// gets the same, from its first document.
+function chromeIdentity(contents) {
+  const identity = {
+    userAgent: CHROME_UA,
+    acceptLanguage: 'en-US,en',
+    platform: NAVIGATOR_PLATFORM,
+    userAgentMetadata: {
+      brands: CHROME_BRANDS,
+      fullVersionList: CHROME_FULL_BRANDS,
+      fullVersion: process.versions.chrome,
+      platform: 'macOS',
+      platformVersion: process.getSystemVersion(),
+      architecture: CHROME_ARCHITECTURES[process.arch].architecture,
+      model: '',
+      mobile: false,
+      bitness: CHROME_ARCHITECTURES[process.arch].bitness,
+      wow64: false,
+    },
+  };
+  const FOLLOW = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
+  const dbg = contents.debugger;
+  const send = (method, params, sessionId) => (sessionId ? dbg.sendCommand(method, params, sessionId) : dbg.sendCommand(method, params));
+  const failed = (what) => (e) => console.error(`[flow] could not describe ${what} as Chrome: ${e.message}`);
+  try {
+    if (!dbg.isAttached()) dbg.attach('1.3');
+    dbg.on('message', (_event, method, params) => {
+      if (method !== 'Target.attachedToTarget') return;
+      const { sessionId, targetInfo } = params;
+      const what = `a page's ${targetInfo.type} ${targetInfo.url}`;
+      const steps = [send('Network.setUserAgentOverride', identity, sessionId).catch(failed(what))];
+      if (targetInfo.type === 'iframe') steps.push(send('Target.setAutoAttach', FOLLOW, sessionId).catch(failed(`the frames and workers of ${what}`)));
+      Promise.all(steps)
+        .then(() => send('Runtime.runIfWaitingForDebugger', {}, sessionId))
+        .catch((e) => console.error(`[flow] could not let ${what} run: ${e.message}`));
+    });
+    send('Network.setUserAgentOverride', identity).catch(failed('this page'));
+    send('Target.setAutoAttach', FOLLOW).catch(failed("this page's frames and workers"));
+  } catch (e) {
+    failed('this page')(e);
+  }
+}
+
+// A guest gets its debugger once it is attached to its <webview>.
+function chromeGuestIdentity(contents) {
+  contents.once('did-attach', () => chromeIdentity(contents));
+}
+
+function setupPageSession() {
+  for (const [key, allowed] of Object.entries(store.getPermissions())) if (typeof allowed === 'boolean') decisions.set(key, allowed);
+  const pages = session.fromPartition('persist:flow');
+  addClientHints(pages);
+  setupPages(pages);
+  passkeys.attach(pages, bringForward);
+  const reports = session.fromPartition(FILE_PAGES);
+  reports.setProxy({ proxyRules: 'socks5://127.0.0.1:1', proxyBypassRules: '<-loopback>' })
+    .then(() => setupPages(reports), (e) => console.error(`[flow] reports will not open: their session could not be cut off the network: ${e.message}`));
+}
+
+function setupPages(ses) {
+  // Not ses.setUserAgent(): it makes Chromium drop the brand list for every guest in the session. Guests get the agent
+  // in chromeGuestIdentity instead, and the main window uses app.userAgentFallback above.
+  ses.on('will-download', (_event, item, wc) => trackDownload(item, wc));
+  files.serveOn(ses);
+  let flushing = null;
+  ses.cookies.on('changed', (_event, cookie, _cause, removed) => {
+    if (!removed && cookie.session && cookie.sameSite !== 'no_restriction') keepSessionCookie(ses, cookie);
+    if (flushing) return;
+    flushing = setTimeout(() => {
+      flushing = null;
+      ses.cookies.flushStore().catch((e) => console.error(`[flow] could not save cookies: ${e.message}`));
+    }, 2000);
+  });
+  // Being asked means the site is trying to use the device now: that is when the page's control shows. It goes again once
+  // the request is answered and whatever came of it (active() below clears it when the device is not in use).
+  ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+    if (permission === 'media') mediaChangedOnly(wc);
+    // A plain link to another scheme never reaches setWindowOpenHandler: it asks for 'openExternal'. A web address
+    // asked for this way (OAuth links in chat pages do it) is still Flow's to show, so it becomes a tab rather than
+    // leaving for whatever browser is the default. Only a scheme another app owns goes out.
+    if (permission === 'openExternal') {
+      const url = details.externalURL || '';
+      if (wc && wc.getType() === 'webview') {
+        if (/^https?:/i.test(url)) {
+          sendNewWindow(wc, url, 'foreground-tab');
+          return callback(false);
+        }
+        if (isAppLink(url)) return askExternal(wc, url, callback);
+      }
+      if (/^mailto:/i.test(url)) return callback(true);
+      console.warn(`[flow] blocked a page link to ${url}`);
+      return callback(false);
+    }
+    if (ALLOWED.has(permission)) return callback(true);
+    if (!PROMPTED.has(permission)) return callback(false);
+    if (permission === 'notifications' && details.isMainFrame === false && crossOriginFrame(details.requestingUrl, wc.getURL())) return callback(false);
+    let origin = '';
+    try {
+      origin = new URL(details.requestingUrl || wc.getURL()).origin;
+    } catch (e) {
+      return callback(false);
+    }
+    const keys = permissionKeys(origin, permission, details.mediaTypes || []);
+    const grant = (allowed) => {
+      if (permission === 'media') mediaChangedOnly(wc);
+      if (!allowed || permission !== 'media') return callback(allowed);
+      macMedia(details.mediaTypes || []).then(callback, (e) => {
+        console.error(`[flow] could not ask macOS for the camera or microphone: ${e.message}`);
+        callback(false);
+      });
+    };
+    if (keys.some((k) => decisions.get(k) === false)) return callback(false);
+  if (permission === 'media') {
+    const p = pages.get(wc.id);
+    if (p) for (const t of details.mediaTypes || []) p.asked[t] = true;
+  }
+  mediaChanged(wc);
+    if (keys.every((k) => decisions.get(k) === true)) return grant(true);
+    const host = wc.hostWebContents;
+    const win = host ? BrowserWindow.fromWebContents(host) : null;
+    const box = { type: 'question', buttons: ['allow', "don't allow"], defaultId: 1, cancelId: 1, message: `${origin} wants to ${permissionLabel(permission, details)}` };
+    (win ? dialog.showMessageBox(win, box) : dialog.showMessageBox(box)).then(({ response }) => {
+      for (const k of keys) decisions.set(k, response === 0);
+      store.setPermissions(Object.fromEntries(decisions));
+      grant(response === 0);
+    }, (e) => {
+      console.error(`[flow] permission prompt failed: ${e.message}`);
+      callback(false);
+    });
+  });
+  // What a page reads (Notification.permission, permissions.query) and what Chromium checks before showing a
+  // notification: the user's answer. One never asked stays granted, Electron's default, since Electron has no "ask".
+  // A cross-origin iframe never gets notifications, as in Chrome, which reads "denied" there.
+  ses.setPermissionCheckHandler((_wc, permission, requestingOrigin, details) => {
+    if (permission === 'notifications' && crossOriginFrame(requestingOrigin, details.embeddingOrigin)) return false;
+    if (!PROMPTED.has(permission) || !URL.canParse(requestingOrigin)) return true;
+    const keys = permissionKeys(new URL(requestingOrigin).origin, permission, details.mediaType ? [details.mediaType] : []);
+    return !keys.some((k) => decisions.get(k) === false);
+  });
+}
+
+app.on('web-contents-created', (_event, contents) => {
+  const type = contents.getType();
+  if (type === 'window') {
+    contents.on('will-attach-webview', (event, webPreferences, params) => {
+      webPreferences.preload = path.join(__dirname, 'guest-preload.js');
+      webPreferences.nodeIntegration = false;
+      // the preload runs in every frame of a page (still sandboxed, isolated, with no Node): in an iframe it only reports
+      // wheels and scrolls for the swipe between pages (guest-preload.js); a page's iframes get nothing else from it
+      webPreferences.nodeIntegrationInSubFrames = true;
+      webPreferences.contextIsolation = true;
+      webPreferences.sandbox = true;
+      webPreferences.webSecurity = true;
+      webPreferences.allowRunningInsecureContent = false;
+      webPreferences.webviewTag = false;
+      webPreferences.experimentalFeatures = false;
+      webPreferences.spellcheck = true;
+      delete webPreferences.enableBlinkFeatures;
+      // Every page runs in persist:flow and a report in FILE_PAGES, whatever partition its <webview> asked for: Electron
+      // builds the guest from webPreferences, so params.partition alone would leave a webview without the attribute in
+      // the default session.
+      const src = params.src || '';
+      webPreferences.partition = isFilePage(src) ? FILE_PAGES : 'persist:flow';
+      params.partition = webPreferences.partition;
+      if (src && !/^(https?:|flow-file:|about:blank$)/i.test(src)) {
+        event.preventDefault();
+        console.warn(`[flow] refused a webview for ${src}`);
+        return;
+      }
+      nextRestore = takeRestore(contents.id, src);
+      if (nextRestore) delete params.src;
+    });
+  } else if (type === 'webview') {
+    chromeGuestIdentity(contents);
+    hardenGuest(contents);
+    pageTexts.watch(contents);
+  }
+});
+
+// ---------- Full Disk Access (macOS) ----------
+
+// Flow's terminals and agents, and touch.js's trackpad settings, reach what macOS keeps behind Full Disk Access, and only
