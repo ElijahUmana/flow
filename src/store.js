@@ -7,6 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const { merge: mergePages } = require('./notes-merge');
+const FlowTree = require('./tree');
 
 const DEBOUNCE_MS = 150;
 const MISSING = Symbol('missing');
@@ -44,15 +45,9 @@ function mergeValue(base, incoming, current) {
   }
   return clone(incoming);
 }
-const VIEW_KEYS = ['at', 'pan', 'panY', 'zoom', 'mainPan', 'mainPanY', 'mainZoom', 'popView'];
-const stableWorkspace = (workspace) => {
-  if (!workspace) return null;
-  const copy = clone(workspace);
-  for (const key of VIEW_KEYS) delete copy[key];
-  for (const zone of copy.zones || []) for (const key of VIEW_KEYS) delete zone[key];
-  for (const w of [...(copy.windows || []), ...(copy.closed || [])]) delete w.osc;
-  return copy;
-};
+const nodesOf = (doc) => FlowTree.nodes(doc && Array.isArray(doc.ws) ? doc.ws : []);
+/* Everything but its children: what a pop-out may change of the workspaces it shows. */
+const ownPart = (node) => { const { children, ...own } = node; return own; };
 
 class Store {
   constructor(dir, { broadcast, onCorrupt, alive, isMain, workspaceOf }) {
@@ -77,7 +72,6 @@ class Store {
     this.seq = 0;
     this.committed = 0;
     this.chain = Promise.resolve();
-    this.revisions = new Map();
     this.senderDocs = new Map();   // webContents id -> the document that window last loaded or saved
   }
 
@@ -100,11 +94,25 @@ class Store {
       return;
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    const migrated = this.migrate(parsed);
     const { bounds, popouts, permissions, ...doc } = parsed;
     this.permissions = permissions && typeof permissions === 'object' && !Array.isArray(permissions) ? permissions : {};
     this.bounds = bounds && typeof bounds === 'object' ? bounds : null;
     this.popouts = Array.isArray(popouts) ? popouts.filter((p) => p && typeof p.hash === 'string' && p.bounds && typeof p.bounds === 'object') : [];
     this.doc = Object.keys(doc).length ? doc : null;
+    if (migrated) this.writeNowSync();
+  }
+
+  /* A state saved by a Flow whose workspaces had sub-workspaces (v11) becomes the tree (v12, src/tree.js), once, after
+     the file is copied as it was next to it. */
+  migrate(parsed) {
+    if (parsed.v !== 11) return false;
+    const backup = path.join(path.dirname(this.file), `flow-state.v11-backup-${Date.now()}.json`);
+    fs.copyFileSync(this.file, backup, fs.constants.COPYFILE_EXCL);
+    fs.chmodSync(backup, 0o600);
+    const report = FlowTree.migrate(parsed);
+    console.log(`[flow] ${this.file} was v11: kept it as ${backup}; now v12, ${report.children} sub-workspace(s) became workspaces of their own (${report.windows} open and ${report.closed} closed windows, ${report.notes} notes, ${report.saved} saved pages moved with them)`);
+    return true;
   }
 
   load(senderId) {
@@ -121,13 +129,7 @@ class Store {
   setBounds(bounds) { this.ensureLoaded(); this.bounds = bounds; this.schedule(); }
 
   accept(next, senderId, now) {
-    const previous = this.doc, revisions = new Map(this.revisions);
-    const stable = (doc) => new Map((doc && Array.isArray(doc.ws) ? doc.ws : []).filter((ws) => ws && ws.id != null)
-      .map((ws) => [String(ws.id), JSON.stringify(stableWorkspace(ws))]));
-    const before = stable(previous), after = stable(next);
-    for (const id of new Set([...before.keys(), ...after.keys()])) {
-      if (before.get(id) !== after.get(id)) this.revisions.set(id, (this.revisions.get(id) || 0) + 1);
-    }
+    const previous = this.doc;
     this.doc = next;
     this.lastSender = senderId;
     this.pendingBroadcast = true;
@@ -138,165 +140,9 @@ class Store {
       else this.schedule();
     } catch (error) {
       this.doc = previous;
-      this.revisions = revisions;
       if (senderDoc === undefined) this.senderDocs.delete(senderId); else this.senderDocs.set(senderId, senderDoc);
       this.pendingBroadcast = false;
       throw error;
     }
     return clone(this.doc);
   }
-
-  // How many accepted saves changed this workspace's model (not its views): equal content reached through a change and
-  // its reversal still counts, so a close can tell that another window touched the workspace while it was deciding.
-  revision(id) { this.ensureLoaded(); return this.revisions.get(String(id)) || 0; }
-
-  save(obj, senderId, pages, base) {
-    this.ensureLoaded();
-    return this.accept(this.merge(obj, senderId, pages, base), senderId, false);
-  }
-
-  flush(obj, senderId, pages, base) {
-    this.ensureLoaded();
-    return this.accept(this.merge(obj, senderId, pages, base), senderId, true);
-  }
-
-  closeWorkspace(obj, senderId, pages, base, targetId, expected, revision) {
-    this.ensureLoaded();
-    this.flushPending();
-    const current = this.doc && Array.isArray(this.doc.ws) ? this.doc.ws.find((ws) => ws && String(ws.id) === String(targetId)) : null;
-    if (!current || this.revision(targetId) !== revision || JSON.stringify(stableWorkspace(current)) !== JSON.stringify(expected)) return { ok: false, doc: clone(this.doc) };
-    return { ok: true, doc: this.accept(this.merge(obj, senderId, pages, base), senderId, true) };
-  }
-
-  merge(obj, senderId, pages, baseDoc) {
-    this.senderBehind = false;
-    const current = this.doc;
-    const known = this.senderDocs.has(senderId) ? this.senderDocs.get(senderId) : current;
-    const base = baseDoc && typeof baseDoc === 'object' ? clone(baseDoc) : clone(known);
-    let incoming = clone(obj);
-    if (Array.isArray(pages) && !this.frozen) this.claims.set(senderId, new Set(pages.map(String)));
-    if (incoming && typeof incoming === 'object' && current && ('pages' in incoming || 'pages' in current)) {
-      const r = mergePages(current.pages, incoming.pages);
-      incoming.pages = r.pages;
-      if (r.ahead) this.senderBehind = true;
-    }
-    const main = !this.isMain || this.isMain(senderId);
-    if (!main && incoming && Array.isArray(incoming.ws) && current && Array.isArray(current.ws)) {
-      const ownedSpace = this.workspaceOf ? this.workspaceOf(senderId) : null;
-      const owned = ownedSpace && typeof ownedSpace === 'object' ? ownedSpace.ws : ownedSpace;
-      const incomingById = new Map(incoming.ws.filter((ws) => ws && ws.id != null).map((ws) => [String(ws.id), ws]));
-      const baseById = new Map((base && Array.isArray(base.ws) ? base.ws : []).filter((ws) => ws && ws.id != null).map((ws) => [String(ws.id), ws]));
-      incoming.ws = current.ws.map((ws) => owned != null && String(ws.id) === String(owned) && incomingById.has(String(ws.id))
-        ? incomingById.get(String(ws.id)) : baseById.get(String(ws.id)) || ws);
-      const baseUi = base && record(base.ui) ? base.ui : {};
-      incoming.ui = record(incoming.ui) ? { ...incoming.ui } : clone(baseUi);
-      for (const key of ['at', 'sbHidden', 'workspaceUndos']) {
-        if (key in baseUi) incoming.ui[key] = baseUi[key];
-        else delete incoming.ui[key];
-      }
-    }
-    let next = base && current ? mergeValue(base, incoming, current) : incoming;
-    if (!next || !Array.isArray(next.ws) || !current || !Array.isArray(current.ws)) return next;
-    const byId = new Map(next.ws.filter((ws) => ws && ws.id != null).map((ws) => [String(ws.id), ws]));
-    const order = main && incoming && Array.isArray(incoming.ws) ? incoming.ws : current.ws;
-    next.ws = order.map((ws) => byId.get(String(ws.id)) || clone(ws));
-    if (main && incoming && record(incoming.ui)) {
-      next.ui = record(next.ui) ? next.ui : {};
-      for (const key of ['at', 'sbHidden', 'workspaceUndos']) {
-        if (key in incoming.ui) next.ui[key] = clone(incoming.ui[key]);
-        else delete next.ui[key];
-      }
-    }
-    const last = new Map(), sent = new Map();
-    for (const ws of current.ws) for (const w of (ws && Array.isArray(ws.windows) ? ws.windows : [])) if (w && w.type === 'page') last.set(w.id, w);
-    for (const ws of (incoming && Array.isArray(incoming.ws) ? incoming.ws : [])) for (const w of (ws && Array.isArray(ws.windows) ? ws.windows : [])) if (w && w.type === 'page') sent.set(w.id, w);
-    for (const ws of next.ws) for (const w of (ws && Array.isArray(ws.windows) ? ws.windows : [])) {
-      if (!w || w.type !== 'page' || !last.has(w.id)) continue;
-      const owner = this.ownerOf(w.id);
-      // A page window's tabs and shown tab are whole: the window that shows it, or any window while none does, sets them.
-      if (owner === undefined || owner === senderId) {
-        const mine = sent.get(w.id);
-        if (mine) for (const key of ['tabs', 'tab']) { if (key in mine) w[key] = clone(mine[key]); else delete w[key]; }
-        continue;
-      }
-      const kept = last.get(w.id);
-      if (JSON.stringify([kept.tabs, kept.tab]) === JSON.stringify([w.tabs, w.tab])) continue;
-      for (const key of ['tabs', 'tab']) {
-        if (key in kept) w[key] = kept[key];
-        else delete w[key];
-      }
-      this.senderBehind = true;
-    }
-    if (!same(next, incoming)) this.senderBehind = true;
-    return next;
-  }
-
-  ownerOf(id) {
-    if (this.frozen) return this.owners.get(id);
-    const open = (wc) => {
-      if (this.alive && this.alive(wc)) return true;
-      this.claims.delete(wc);
-      return false;
-    };
-    const cur = this.owners.get(id);
-    if (cur !== undefined && open(cur) && this.claims.has(cur) && this.claims.get(cur).has(id)) return cur;
-    for (const [wc, ids] of [...this.claims]) if (ids.has(id) && open(wc)) { this.owners.set(id, wc); return wc; }
-    this.owners.delete(id);
-    return undefined;
-  }
-
-  freezeOwners() { for (const ids of [...this.claims.values()]) for (const id of ids) this.ownerOf(id); this.frozen = true; }
-  flushPending() { if (this.timer || this.seq > this.committed) this.writeNowSync(); }
-
-  schedule() {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      const seq = ++this.seq;
-      const text = this.serialize();
-      this.announce();
-      this.chain = this.chain.then(() => this.writeAsync(seq, text)).catch((e) => console.error(`[flow] could not save ${this.file}: ${e.message}`));
-    }, DEBOUNCE_MS);
-  }
-
-  serialize() {
-    return JSON.stringify(Object.assign({}, this.doc || {}, this.bounds ? { bounds: this.bounds } : {}, this.popouts.length ? { popouts: this.popouts } : {},
-      Object.keys(this.permissions).length ? { permissions: this.permissions } : {}));
-  }
-
-  announce() {
-    if (!this.pendingBroadcast) return;
-    this.pendingBroadcast = false;
-    if (this.doc) this.broadcast(this.doc, this.senderBehind ? null : this.lastSender);
-  }
-
-  writeNowSync() {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = null;
-    const seq = ++this.seq;
-    const text = this.serialize();
-    const tmp = `${this.file}.${process.pid}.${seq}.tmp`;
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const fd = fs.openSync(tmp, 'w', 0o600);
-    try { fs.writeSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    fs.renameSync(tmp, this.file);
-    this.committed = seq;
-    this.announce();
-  }
-
-  async writeAsync(seq, text) {
-    const tmp = `${this.file}.${process.pid}.${seq}.tmp`;
-    await fs.promises.mkdir(path.dirname(this.file), { recursive: true });
-    const fh = await fs.promises.open(tmp, 'w', 0o600);
-    try { await fh.writeFile(text); await fh.sync(); } finally { await fh.close(); }
-    if (seq < this.committed) { await fs.promises.unlink(tmp); return; }
-    fs.renameSync(tmp, this.file);
-    this.committed = seq;
-  }
-}
-
-module.exports = { Store };
-
-
-
-
